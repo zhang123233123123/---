@@ -1,0 +1,210 @@
+"use client";
+
+import { FormEvent, useEffect, useMemo, useState } from "react";
+
+type Message = { from: "os" | "you"; body: string };
+type Task = Record<string, unknown> & { id?: string; task_id?: string; title?: string; status?: string };
+type Session = Record<string, unknown> & { session_id?: string; task_id?: string; title?: string; start?: string; end?: string; status?: string };
+type Plan = Record<string, unknown> & { sessions?: Session[]; rationale?: string; status?: string };
+type Snapshot = {
+  identity?: Record<string, unknown>;
+  state?: Record<string, unknown>;
+  tasks?: { tasks?: Task[] };
+  plan?: { candidate?: Plan | null; active?: Plan | null; history?: Plan[] };
+};
+type MobilePanel = "chat" | "calendar" | "tasks";
+
+const initialMessage = "早上好。我已经准备好和你一起安排今天。你想先处理哪件事？";
+
+export default function Home() {
+  const [booted, setBooted] = useState(false);
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [messages, setMessages] = useState<Message[]>([{ from: "os", body: initialMessage }]);
+  const [input, setInput] = useState("");
+  const [sending, setSending] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [mobilePanel, setMobilePanel] = useState<MobilePanel>("chat");
+  const [checkinOpen, setCheckinOpen] = useState(false);
+  const [checkin, setCheckin] = useState({ energy: "", fatigue: "", stress: "", focus_difficulty: "", available_minutes: "", free_text: "" });
+
+  async function loadSnapshot() {
+    setLoading(true);
+    try {
+      const [response, conversation] = await Promise.all([fetch("/api/snapshot", { cache: "no-store" }), fetch("/api/conversation", { cache: "no-store" })]);
+      if (!response.ok) throw new Error("无法读取个人空间");
+      const body = await response.json();
+      setSnapshot(body.snapshot);
+      if (conversation.ok) {
+        const turns = (await conversation.json()).turns || [];
+        if (turns.length) setMessages(turns.map((turn: Record<string, unknown>) => ({ from: turn.role === "user" ? "you" : "os", body: String(turn.content || "") })));
+      }
+      setError("");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "连接失败");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => { void loadSnapshot(); }, []);
+
+  const tasks = snapshot?.tasks?.tasks || [];
+  const candidate = snapshot?.plan?.candidate || null;
+  const active = snapshot?.plan?.active || null;
+  const selectedTask = tasks.find((task) => taskKey(task) === selectedTaskId) || tasks[0] || null;
+
+  useEffect(() => {
+    if (!selectedTaskId && tasks[0]) setSelectedTaskId(taskKey(tasks[0]));
+  }, [selectedTaskId, tasks]);
+
+  async function submitMessage(raw: string) {
+    const message = raw.trim();
+    if (!message || sending) return;
+    setMessages((items) => [...items, { from: "you", body: message }]);
+    setInput("");
+    setSending(true);
+    setError("");
+    try {
+      const response = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ message }),
+      });
+      const accepted = await response.json();
+      if (!response.ok) throw new Error(accepted.message || "Codex 暂时没有回应");
+      let job = accepted.job;
+      for (let attempt = 0; attempt < 90 && job?.status === "running"; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const status = await fetch(`/api/jobs?id=${encodeURIComponent(job.id)}`, { cache: "no-store" });
+        if (!status.ok) throw new Error("无法读取 Codex 任务状态");
+        job = (await status.json()).job;
+      }
+      if (job?.status !== "completed") throw new Error(job?.message || "Codex 处理超时");
+      setSnapshot(job.snapshot);
+      setMessages((items) => [...items, { from: "os", body: job.response?.message || job.response?.user_message || "已更新你的个人空间。" }]);
+      setMobilePanel("calendar");
+    } catch (reason) {
+      const messageText = reason instanceof Error ? reason.message : "请重试";
+      setError(messageText);
+      setMessages((items) => [...items, { from: "os", body: `连接失败：${messageText}` }]);
+    } finally {
+      setSending(false);
+    }
+  }
+
+  function transmit(event: FormEvent) {
+    event.preventDefault();
+    void submitMessage(input);
+  }
+
+  async function recordBehavior(type: string, payload: Record<string, unknown> = {}) {
+    try { await fetch("/api/behavior", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type, payload }) }); } catch { /* non-blocking evidence */ }
+  }
+
+  async function submitCheckin(event: FormEvent) {
+    event.preventDefault(); setSending(true); setError("");
+    try {
+      const response = await fetch("/api/state-checkin", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(checkin) });
+      const body = await response.json(); if (!response.ok) throw new Error(body.message || "状态保存失败");
+      setSnapshot(body.snapshot); setCheckinOpen(false);
+      setMessages((items) => [...items, { from: "os", body: "已保存你当前的状态。接下来六小时内的安排会参考这次精力与负荷信息。" }]);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "状态保存失败"); }
+    finally { setSending(false); }
+  }
+
+  if (!booted) return <Boot onEnter={() => setBooted(true)} />;
+
+  return <main className="workbench-root">
+    <div className="noise" />
+    <div className="workbench-shell">
+      <header className="workbench-topbar">
+        <div className="brand"><span className="brand-pixel">H</span><div><b>HUMAN.OS</b><small>PERSONAL WORKSPACE · DEFAULT</small></div></div>
+        <div className={`agent-status ${sending ? "thinking" : ""}`}><i />{sending ? "CODEX THINKING" : "CODEX ONLINE"}</div>
+      </header>
+
+      <nav className="mobile-switcher">
+        <MobileButton active={mobilePanel === "chat"} onClick={() => setMobilePanel("chat")}>对话</MobileButton>
+        <MobileButton active={mobilePanel === "calendar"} onClick={() => setMobilePanel("calendar")}>日历</MobileButton>
+        <MobileButton active={mobilePanel === "tasks"} onClick={() => setMobilePanel("tasks")}>任务</MobileButton>
+      </nav>
+
+      {error && <div className="workspace-error">{error}<button onClick={() => void loadSnapshot()}>重试</button></div>}
+
+      <div className="workbench-grid">
+        <section className={`chat-column mobile-${mobilePanel}`}>
+          <PanelTitle eyebrow="CONVERSATION" title="与 Codex 对话" trailing={sending ? "处理中" : "已连接"} />
+          <StateCheckin state={snapshot?.state || {}} open={checkinOpen} values={checkin} disabled={sending} onOpen={() => setCheckinOpen((value) => !value)} onChange={(name, value) => setCheckin((current) => ({ ...current, [name]: value }))} onSubmit={submitCheckin} />
+          <div className="message-list">
+            {messages.map((message, index) => <div className={`wb-message ${message.from}`} key={index}><span>{message.from === "os" ? "OS" : "YOU"}</span><p>{message.body}</p></div>)}
+            {sending && <div className="wb-message os waiting"><span>OS</span><p><i/><i/><i/> 正在读取并更新你的空间</p></div>}
+          </div>
+          <form className="wb-command" onSubmit={transmit}>
+            <textarea aria-label="发送给 HumanOS" disabled={sending} value={input} onChange={(event) => setInput(event.target.value)} placeholder={sending ? "Codex 正在处理…" : "告诉 Codex 你想增加、调整或完成什么…"} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void submitMessage(input); } }} />
+            <button disabled={sending || !input.trim()}>{sending ? "···" : "发送 ↗"}</button>
+          </form>
+        </section>
+
+        <section className={`calendar-column mobile-${mobilePanel}`}>
+          <PanelTitle eyebrow="WEEK MAP" title="本周日历" trailing={candidate ? "候选待确认" : active ? "计划已生效" : "尚未排期"} />
+          {candidate && <CandidateBar plan={candidate} disabled={sending} onConfirm={() => { void recordBehavior("plan_confirm_requested", { version: candidate.version }); void submitMessage("确认当前候选计划并使其生效"); }} onRevise={() => { void recordBehavior("plan_revision_requested", { version: candidate.version }); setInput("我想修改当前候选计划："); setMobilePanel("chat"); }} onCancel={() => { void recordBehavior("plan_cancel_requested", { version: candidate.version }); void submitMessage("取消当前候选计划，不要修改已生效计划"); }} />}
+          <Calendar active={active} candidate={candidate} tasks={tasks} loading={loading} onSelectTask={(id) => { setSelectedTaskId(id); setMobilePanel("tasks"); }} />
+          <div className="calendar-legend"><span><i className="active-dot"/>已生效</span><span><i className="candidate-dot"/>候选计划</span></div>
+          {(candidate || active) && <div className="planning-basis"><b>本次安排依据</b><span>{String((candidate || active)?.rationale || "任务、截止时间、现有日历与最新有效状态")}</span></div>}
+        </section>
+
+        <aside className={`task-column mobile-${mobilePanel}`}>
+          <PanelTitle eyebrow="TASK DETAIL" title="任务详情" trailing={`${tasks.length} 项`} />
+          <div className="task-list">
+            {tasks.map((task) => <button className={taskKey(task) === taskKey(selectedTask || {}) ? "selected" : ""} key={taskKey(task)} onClick={() => setSelectedTaskId(taskKey(task))}><span>{String(task.status || "queued")}</span><b>{String(task.title || "未命名任务")}</b><small>{formatDeadline(task.deadline)}</small></button>)}
+            {!loading && tasks.length === 0 && <Empty title="还没有真实任务" detail="在左侧告诉 Codex 你需要完成什么。" />}
+          </div>
+          {selectedTask && <TaskDetail task={selectedTask} disabled={sending} onAction={(text) => void submitMessage(text)} />}
+        </aside>
+      </div>
+    </div>
+  </main>;
+}
+
+function Boot({ onEnter }: { onEnter: () => void }) { return <main className="boot-screen"><div className="noise"/><section className="boot-card"><div className="boot-mark"><span>H</span></div><p className="eyebrow">PERSONAL OPERATING SYSTEM</p><h1>HUMAN<span>.OS</span></h1><p className="boot-copy">Conversation, calendar and tasks — one workspace maintained by Codex.</p><div className="boot-meta"><span>NODE / PERSONAL</span><span className="online">● READY</span></div><button className="enter" onClick={onEnter}>ENTER WORKSPACE <b>→</b></button><p className="privacy">PRIVATE MEMORY · CANDIDATE FIRST · CODEX LINK</p></section></main> }
+
+function PanelTitle({ eyebrow, title, trailing }: { eyebrow: string; title: string; trailing: string }) { return <header className="wb-panel-title"><div><small>{eyebrow}</small><h2>{title}</h2></div><span>{trailing}</span></header> }
+
+function StateCheckin({ state, open, values, disabled, onOpen, onChange, onSubmit }: { state: Record<string, unknown>; open: boolean; values: Record<string, string>; disabled: boolean; onOpen: () => void; onChange: (name: string, value: string) => void; onSubmit: (event: FormEvent) => void }) {
+  const reported = typeof state.reported_at === "string" ? new Date(state.reported_at) : null;
+  const fresh = state.source === "user_self_report" && reported && Date.now() - reported.getTime() <= 6 * 60 * 60 * 1000;
+  return <div className={`state-checkin ${fresh ? "fresh" : "stale"}`}><button className="checkin-summary" onClick={onOpen}><span>{fresh ? `当前精力 ${state.energy ?? "—"}` : "当前状态尚未上报"}</span><b>{open ? "收起" : fresh ? "更新状态" : "立即签到"}</b></button>{open && <form onSubmit={onSubmit}><div className="checkin-grid"><CheckinField label="精力 0–100" name="energy" value={values.energy} onChange={onChange}/><CheckinField label="疲劳 0–10" name="fatigue" value={values.fatigue} onChange={onChange}/><CheckinField label="压力 0–10" name="stress" value={values.stress} onChange={onChange}/><CheckinField label="专注困难 0–10" name="focus_difficulty" value={values.focus_difficulty} onChange={onChange}/><CheckinField label="可用分钟" name="available_minutes" value={values.available_minutes} onChange={onChange}/></div><textarea value={values.free_text} onChange={(event) => onChange("free_text", event.target.value)} placeholder="环境、身体感受或其他背景…"/><button disabled={disabled || !values.energy}>保存当前状态</button></form>}</div>
+}
+
+function CheckinField({ label, name, value, onChange }: { label: string; name: string; value: string; onChange: (name: string, value: string) => void }) { return <label><span>{label}</span><input type="number" min="0" value={value} onChange={(event) => onChange(name, event.target.value)}/></label> }
+
+function CandidateBar({ plan, disabled, onConfirm, onRevise, onCancel }: { plan: Plan; disabled: boolean; onConfirm: () => void; onRevise: () => void; onCancel: () => void }) { return <div className="candidate-bar"><div><b>候选计划尚未生效</b><p>{String(plan.rationale || "请确认后再写入正式日历。")}</p></div><div><button disabled={disabled} onClick={onConfirm}>确认计划</button><button disabled={disabled} onClick={onRevise}>要求修改</button><button disabled={disabled} onClick={onCancel}>取消</button></div></div> }
+
+function Calendar({ active, candidate, tasks, loading, onSelectTask }: { active: Plan | null; candidate: Plan | null; tasks: Task[]; loading: boolean; onSelectTask: (id: string) => void }) {
+  const sessions = useMemo(() => [
+    ...((active?.sessions || []).map((session) => ({ ...session, layer: "active" }))),
+    ...((candidate?.sessions || []).map((session) => ({ ...session, layer: "candidate" }))),
+  ], [active, candidate]);
+  const week = useMemo(() => weekDays(), []);
+  if (loading) return <div className="calendar-loading">正在读取真实计划…</div>;
+  return <div className="real-calendar">
+    {week.map((date) => {
+      const dateKey = localDateKey(date);
+      const daySessions = sessions.filter((session) => typeof session.start === "string" && session.start.slice(0, 10) === dateKey);
+      return <div className="calendar-day" key={dateKey}><header><span>{date.toLocaleDateString("zh-CN", { weekday: "short" })}</span><b>{date.getDate()}</b></header><div className="day-events">{daySessions.map((session) => <button className={`calendar-event ${session.layer}`} key={String(session.session_id || `${session.title}-${session.start}`)} onClick={() => { const id = String(session.task_id || ""); if (id) onSelectTask(id); }}><time>{formatTime(session.start)}–{formatTime(session.end)}</time><strong>{String(session.title || taskTitle(tasks, String(session.task_id || "")) || "计划时段")}</strong><small>{session.layer === "candidate" ? "待确认" : String(session.status || "scheduled")}</small></button>)}{daySessions.length === 0 && <span className="free-day">空闲</span>}</div></div>;
+    })}
+  </div>;
+}
+
+function TaskDetail({ task, disabled, onAction }: { task: Task; disabled: boolean; onAction: (text: string) => void }) { const title = String(task.title || "未命名任务"); return <div className="task-detail"><span className="detail-status">{String(task.status || "queued")}</span><h3>{title}</h3><dl><DataRow label="截止时间" value={formatDeadline(task.deadline)}/><DataRow label="预计时长" value={task.estimated_minutes ? `${task.estimated_minutes} 分钟` : "未设置"}/><DataRow label="优先级" value={String(task.priority || "未设置")}/><DataRow label="进度" value={task.progress === undefined ? "未记录" : `${task.progress}%`}/><DataRow label="下一步" value={String(task.next_action || "未记录")}/></dl><div className="task-actions"><button disabled={disabled} onClick={() => onAction(`将任务“${title}”标记为已完成`)}>完成任务</button><button disabled={disabled} onClick={() => onAction(`我想调整任务“${title}”：`)}>调整任务</button></div></div> }
+
+function DataRow({ label, value }: { label: string; value: string }) { return <div><dt>{label}</dt><dd>{value}</dd></div> }
+function Empty({ title, detail }: { title: string; detail: string }) { return <div className="wb-empty"><b>{title}</b><p>{detail}</p></div> }
+function MobileButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) { return <button className={active ? "active" : ""} onClick={onClick}>{children}</button> }
+function taskKey(task: Task) { return String(task.id || task.task_id || task.title || "task"); }
+function taskTitle(tasks: Task[], id: string) { return tasks.find((task) => taskKey(task) === id)?.title; }
+function formatTime(value: unknown) { if (typeof value !== "string") return "--:--"; const date = new Date(value); return Number.isNaN(date.getTime()) ? value.slice(11, 16) : date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }); }
+function formatDeadline(value: unknown) { if (!value) return "无截止时间"; const date = new Date(String(value)); return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }); }
+function localDateKey(date: Date) { const year = date.getFullYear(); const month = String(date.getMonth() + 1).padStart(2, "0"); const day = String(date.getDate()).padStart(2, "0"); return `${year}-${month}-${day}`; }
+function weekDays() { const now = new Date(); const monday = new Date(now); const day = now.getDay() || 7; monday.setDate(now.getDate() - day + 1); monday.setHours(0, 0, 0, 0); return Array.from({ length: 7 }, (_, index) => { const date = new Date(monday); date.setDate(monday.getDate() + index); return date; }); }

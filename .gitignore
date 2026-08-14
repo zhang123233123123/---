@@ -1,0 +1,39 @@
+# macOS and editor files
+.DS_Store
+.idea/
+.vscode/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Dependencies and generated frontend output
+node_modules/
+.next/
+.vinext/
+.wrangler/
+.vercel/
+dist/
+out/
+/build/
+coverage/
+outputs/
+work/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# Runtime accounts and user data
+accounts/
+data/
+users/*
+!users/.gitkeep
+
+# Python cache
+__pycache__/
+*.py[cod]

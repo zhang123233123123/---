@@ -1,0 +1,75 @@
+# HumanOS New Version
+
+HumanOS is a personal planning workspace driven by Codex. The web interface
+provides conversation, calendar, task and state check-in views; the runtime
+binds every request to a user workspace and lets the HumanOS skill update that
+user's structured files.
+
+## Repository layout
+
+```text
+future-web/                         Web interface
+runtime/server.mjs                  Codex runtime and HTTP API
+skills/humanos-personal-agent/      Agent instructions, contracts and scripts
+templates/user/                     Empty schema-compatible user workspace
+users/                              Local placeholder only; real data is ignored
+```
+
+Runtime account records, user workspaces, environment files, dependencies and
+build output are intentionally excluded from Git.
+
+## Requirements
+
+- Node.js 22.13 or newer
+- Python 3
+- Codex CLI, authenticated with `codex login`
+
+## Local development
+
+Install and start the web interface:
+
+```bash
+cd future-web
+npm install
+npm run dev
+```
+
+In another terminal, start the Codex runtime from the repository root:
+
+```bash
+HUMANOS_ROOT="$PWD" HUMANOS_DEFAULT_USER=default PORT=8787 node runtime/server.mjs
+```
+
+The runtime creates persistent data under `data/users/<user-id>/`. The current
+implementation defaults to one bound user. Before enabling public multi-user
+access, authentication must supply a trusted user ID; user-provided chat text
+must never select a workspace.
+
+## Runtime API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/health` | Runtime and agent availability |
+| `GET` | `/api/snapshot` | Current structured user state |
+| `GET` | `/api/conversation` | Recent conversation turns |
+| `POST` | `/api/chat` | Start a Codex job |
+| `GET` | `/api/jobs?id=...` | Poll a Codex job |
+| `POST` | `/api/state-checkin` | Persist self-reported state |
+| `POST` | `/api/behavior` | Record a user behavior event |
+
+## Production mapping
+
+The current DigitalOcean deployment uses `/root/humanos-app/` as
+`HUMANOS_ROOT`, with `future-web/` as the frontend source and
+`runtime/server.mjs` on port `8787`. Nginx should expose only HTTPS and proxy
+same-origin API requests to the runtime. Do not commit production user data or
+Codex credentials.
+
+## Verification
+
+```bash
+cd future-web
+npm run lint
+npm test
+```
+

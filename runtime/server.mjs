@@ -231,6 +231,17 @@ const server = http.createServer(async (request, response) => {
       await atomicJson(workspace, "execution.json", execution); await appendJsonl(workspace, userId, "behavior.jsonl", { timestamp: now.toISOString(), type: `focus_${action}`, payload: { task_id: body.task_id || execution.current?.task_id || null } });
       return json(response, 200, { execution, snapshot: await snapshot(workspace, userId) });
     }
+    if (request.method === "POST" && request.url === "/api/profile") {
+      const body = await readBody(request); await ensureWorkspace(workspace, userId); const now = new Date().toISOString();
+      const identity = JSON.parse(await fs.readFile(path.join(workspace, "identity.json"), "utf8")); const profile = JSON.parse(await fs.readFile(path.join(workspace, "profile.json"), "utf8"));
+      const displayName = String(body.display_name || "").trim(); const timezone = String(body.timezone || identity.timezone || "Asia/Shanghai").trim();
+      if (!displayName || displayName.length > 60) return json(response, 400, { error: "invalid_display_name", message: "请填写 1–60 个字符的名字" });
+      try { new Intl.DateTimeFormat("en-US", { timeZone: timezone }); } catch { return json(response, 400, { error: "invalid_timezone", message: "时区格式无效" }); }
+      const rawUpdate = { display_name: displayName, timezone, primary_goal: String(body.primary_goal || "").trim(), work_style: String(body.work_style || "").trim(), planning_preference: String(body.planning_preference || "balanced").trim() };
+      identity.display_name = displayName; identity.timezone = timezone; profile.raw_user_input = { ...(profile.raw_user_input || {}), profile_update: rawUpdate }; profile.structured_profile = { ...(profile.structured_profile || {}), primary_goal: rawUpdate.primary_goal, work_style: rawUpdate.work_style, planning_preference: rawUpdate.planning_preference }; profile.updated_at = now;
+      await atomicJson(workspace, "identity.json", identity); await atomicJson(workspace, "profile.json", profile); await appendJsonl(workspace, userId, "history.jsonl", { timestamp: now, type: "profile_updated", raw_input: rawUpdate, interpretation: "Updated self-reported profile fields.", updated_files: ["identity.json", "profile.json"] });
+      return json(response, 200, { message: "个人信息已保存", snapshot: await snapshot(workspace, userId) });
+    }
     if (request.method === "POST" && request.url === "/api/behavior") { const body = await readBody(request); if (typeof body.type !== "string" || !body.type.trim()) return json(response, 400, { error: "event_type_required" }); await appendJsonl(workspace, userId, "behavior.jsonl", { timestamp: new Date().toISOString(), type: body.type.trim(), payload: body.payload || {} }); return json(response, 201, { saved: true }); }
     json(response, 404, { error: "not_found" });
   } catch (error) { json(response, 500, { error: "runtime_failed", message: error instanceof Error ? error.message : "Unknown error" }); }

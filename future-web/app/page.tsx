@@ -13,6 +13,7 @@ type Snapshot = {
   plan?: { candidate?: Plan | null; active?: Plan | null; history?: Plan[] };
 };
 type MobilePanel = "chat" | "calendar" | "tasks";
+type OnboardingData = { display_name: string; timezone: string; primary_goal: string; work_style: string; planning_preference: string };
 
 const initialMessage = "早上好。我已经准备好和你一起安排今天。你想先处理哪件事？";
 
@@ -28,6 +29,7 @@ export default function Home() {
   const [mobilePanel, setMobilePanel] = useState<MobilePanel>("chat");
   const [checkinOpen, setCheckinOpen] = useState(false);
   const [checkin, setCheckin] = useState({ energy: "", fatigue: "", stress: "", focus_difficulty: "", available_minutes: "", free_text: "" });
+  const [onboarding, setOnboarding] = useState<OnboardingData>({ display_name: "", timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai", primary_goal: "", work_style: "", planning_preference: "balanced" });
 
   async function loadSnapshot() {
     setLoading(true);
@@ -48,16 +50,15 @@ export default function Home() {
     }
   }
 
-  useEffect(() => { void loadSnapshot(); }, []);
+  useEffect(() => {
+    const timer = window.setTimeout(() => void loadSnapshot(), 0);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   const tasks = snapshot?.tasks?.tasks || [];
   const candidate = snapshot?.plan?.candidate || null;
   const active = snapshot?.plan?.active || null;
   const selectedTask = tasks.find((task) => taskKey(task) === selectedTaskId) || tasks[0] || null;
-
-  useEffect(() => {
-    if (!selectedTaskId && tasks[0]) setSelectedTaskId(taskKey(tasks[0]));
-  }, [selectedTaskId, tasks]);
 
   async function submitMessage(raw: string) {
     const message = raw.trim();
@@ -114,13 +115,26 @@ export default function Home() {
     finally { setSending(false); }
   }
 
+  async function submitOnboarding(event: FormEvent) {
+    event.preventDefault(); setSending(true); setError("");
+    try {
+      const response = await fetch("/api/onboarding", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(onboarding) });
+      const body = await response.json(); if (!response.ok) throw new Error(body.message || "用户建立失败");
+      setSnapshot(body.snapshot);
+      setMessages([{ from: "os", body: body.message || `欢迎你，${onboarding.display_name}。` }]);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "用户建立失败"); }
+    finally { setSending(false); }
+  }
+
   if (!booted) return <Boot onEnter={() => setBooted(true)} />;
+  if (loading) return <main className="onboarding-root"><div className="noise"/><div className="onboarding-loading">正在读取你的个人空间…</div></main>;
+  if (snapshot?.identity?.onboarding_status !== "active") return <Onboarding values={onboarding} disabled={sending} error={error} onChange={(name, value) => setOnboarding((current) => ({ ...current, [name]: value }))} onSubmit={submitOnboarding} />;
 
   return <main className="workbench-root">
     <div className="noise" />
     <div className="workbench-shell">
       <header className="workbench-topbar">
-        <div className="brand"><span className="brand-pixel">H</span><div><b>HUMAN.OS</b><small>PERSONAL WORKSPACE · DEFAULT</small></div></div>
+        <div className="brand"><span className="brand-pixel">H</span><div><b>HUMAN.OS</b><small>PERSONAL WORKSPACE · {String(snapshot?.identity?.display_name || "USER").toUpperCase()}</small></div></div>
         <div className={`agent-status ${sending ? "thinking" : ""}`}><i />{sending ? "CODEX THINKING" : "CODEX ONLINE"}</div>
       </header>
 
@@ -169,11 +183,17 @@ export default function Home() {
 
 function Boot({ onEnter }: { onEnter: () => void }) { return <main className="boot-screen"><div className="noise"/><section className="boot-card"><div className="boot-mark"><span>H</span></div><p className="eyebrow">PERSONAL OPERATING SYSTEM</p><h1>HUMAN<span>.OS</span></h1><p className="boot-copy">Conversation, calendar and tasks — one workspace maintained by Codex.</p><div className="boot-meta"><span>NODE / PERSONAL</span><span className="online">● READY</span></div><button className="enter" onClick={onEnter}>ENTER WORKSPACE <b>→</b></button><p className="privacy">PRIVATE MEMORY · CANDIDATE FIRST · CODEX LINK</p></section></main> }
 
+function Onboarding({ values, disabled, error, onChange, onSubmit }: { values: OnboardingData; disabled: boolean; error: string; onChange: (name: keyof OnboardingData, value: string) => void; onSubmit: (event: FormEvent) => void }) {
+  const options = [["balanced", "平衡", "重点与余量兼顾"], ["structured", "紧凑", "明确、结构化"], ["gentle", "宽松", "更多缓冲时间"]];
+  return <main className="onboarding-root"><div className="noise"/><section className="onboarding-shell"><header><div className="brand"><span className="brand-pixel">H</span><div><b>HUMAN.OS</b><small>NEW PERSONAL NODE</small></div></div><span>SETUP 01 / 01</span></header><div className="onboarding-grid"><div className="onboarding-intro"><p className="eyebrow">INITIALIZE YOUR WORKSPACE</p><h1>先让 HumanOS<br/><em>认识真实的你。</em></h1><p>这些信息用来建立你的个人规划空间。它们只会绑定到当前用户，之后也可以修改。</p><div className="setup-points"><span>01 个人身份</span><span>02 工作节奏</span><span>03 规划偏好</span></div></div><form className="onboarding-form" onSubmit={onSubmit}><label><span>我们该怎么称呼你？ *</span><input required maxLength={60} value={values.display_name} onChange={(event) => onChange("display_name", event.target.value)} placeholder="例如：小简"/></label><label><span>你现在最想推进的事</span><textarea value={values.primary_goal} onChange={(event) => onChange("primary_goal", event.target.value)} placeholder="例如：完成论文，同时保持稳定作息"/></label><label><span>你通常怎样工作？</span><textarea value={values.work_style} onChange={(event) => onChange("work_style", event.target.value)} placeholder="例如：上午更专注，下午适合处理琐事"/></label><fieldset><legend>你希望计划怎样安排？</legend><div className="preference-options">{options.map(([value, title, detail]) => <label key={value} className={values.planning_preference === value ? "selected" : ""}><input type="radio" name="preference" value={value} checked={values.planning_preference === value} onChange={() => onChange("planning_preference", value)}/><b>{title}</b><small>{detail}</small></label>)}</div></fieldset><label><span>时区</span><input required value={values.timezone} onChange={(event) => onChange("timezone", event.target.value)} /></label>{error && <p className="onboarding-error">{error}</p>}<button className="create-user" disabled={disabled || !values.display_name.trim()}>{disabled ? "正在建立个人空间…" : "建立我的 HumanOS  →"}</button><small className="privacy-note">你的资料仅用于当前个人空间</small></form></div></section></main>;
+}
+
 function PanelTitle({ eyebrow, title, trailing }: { eyebrow: string; title: string; trailing: string }) { return <header className="wb-panel-title"><div><small>{eyebrow}</small><h2>{title}</h2></div><span>{trailing}</span></header> }
 
 function StateCheckin({ state, open, values, disabled, onOpen, onChange, onSubmit }: { state: Record<string, unknown>; open: boolean; values: Record<string, string>; disabled: boolean; onOpen: () => void; onChange: (name: string, value: string) => void; onSubmit: (event: FormEvent) => void }) {
   const reported = typeof state.reported_at === "string" ? new Date(state.reported_at) : null;
-  const fresh = state.source === "user_self_report" && reported && Date.now() - reported.getTime() <= 6 * 60 * 60 * 1000;
+  const [renderedAt] = useState(Date.now);
+  const fresh = state.source === "user_self_report" && reported && renderedAt - reported.getTime() <= 6 * 60 * 60 * 1000;
   return <div className={`state-checkin ${fresh ? "fresh" : "stale"}`}><button className="checkin-summary" onClick={onOpen}><span>{fresh ? `当前精力 ${state.energy ?? "—"}` : "当前状态尚未上报"}</span><b>{open ? "收起" : fresh ? "更新状态" : "立即签到"}</b></button>{open && <form onSubmit={onSubmit}><div className="checkin-grid"><CheckinField label="精力 0–100" name="energy" value={values.energy} onChange={onChange}/><CheckinField label="疲劳 0–10" name="fatigue" value={values.fatigue} onChange={onChange}/><CheckinField label="压力 0–10" name="stress" value={values.stress} onChange={onChange}/><CheckinField label="专注困难 0–10" name="focus_difficulty" value={values.focus_difficulty} onChange={onChange}/><CheckinField label="可用分钟" name="available_minutes" value={values.available_minutes} onChange={onChange}/></div><textarea value={values.free_text} onChange={(event) => onChange("free_text", event.target.value)} placeholder="环境、身体感受或其他背景…"/><button disabled={disabled || !values.energy}>保存当前状态</button></form>}</div>
 }
 

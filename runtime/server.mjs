@@ -14,7 +14,7 @@ const jobs = new Map();
 const execFileAsync = promisify(execFile);
 
 const defaults = {
-  identity: { user_id: USER_ID, display_name: "Jian", timezone: "Asia/Shanghai", onboarding_status: "active" },
+  identity: { user_id: USER_ID, display_name: "", timezone: "Asia/Shanghai", created_at: null, onboarding_status: "not_started" },
   profile: { raw_user_input: {}, structured_profile: {}, confirmed_preferences: [], candidate_observations: [], updated_at: null },
   state: { reported_at: null, valid_until: null, source: "default", energy: null, focus: null, focus_difficulty: null, fatigue: null, stress: null, available_minutes: null, environment: "", free_text: "" },
   tasks: { tasks: [] },
@@ -127,6 +127,26 @@ const server = http.createServer(async (request, response) => {
       await atomicJson("state.json", state);
       await appendJsonl("behavior.jsonl", { timestamp: now.toISOString(), type: "state_checkin", payload: state });
       return json(response, 200, { state, snapshot: await snapshot() });
+    }
+    if (request.method === "POST" && request.url === "/api/onboarding") {
+      let raw = ""; for await (const chunk of request) raw += chunk;
+      const body = JSON.parse(raw || "{}");
+      const displayName = String(body.display_name || "").trim();
+      const timezone = String(body.timezone || "Asia/Shanghai").trim();
+      if (!displayName) return json(response, 400, { error: "display_name_required", message: "请填写你希望使用的名字" });
+      if (displayName.length > 60) return json(response, 400, { error: "display_name_too_long", message: "名字请控制在 60 个字符以内" });
+      try { new Intl.DateTimeFormat("en-US", { timeZone: timezone }); } catch { return json(response, 400, { error: "invalid_timezone", message: "时区格式无效" }); }
+      await ensureWorkspace();
+      const now = new Date().toISOString();
+      const currentIdentity = JSON.parse(await fs.readFile(path.join(workspace, "identity.json"), "utf8"));
+      const currentProfile = JSON.parse(await fs.readFile(path.join(workspace, "profile.json"), "utf8"));
+      const rawUserInput = { display_name: displayName, timezone, primary_goal: String(body.primary_goal || "").trim(), work_style: String(body.work_style || "").trim(), planning_preference: String(body.planning_preference || "balanced").trim() };
+      const identity = { ...currentIdentity, display_name: displayName, timezone, created_at: currentIdentity.created_at || now, onboarding_status: "active" };
+      const profile = { ...currentProfile, raw_user_input: { ...(currentProfile.raw_user_input || {}), onboarding: rawUserInput }, structured_profile: { ...(currentProfile.structured_profile || {}), primary_goal: rawUserInput.primary_goal, work_style: rawUserInput.work_style, planning_preference: rawUserInput.planning_preference }, updated_at: now };
+      await atomicJson("identity.json", identity);
+      await atomicJson("profile.json", profile);
+      await appendJsonl("history.jsonl", { timestamp: now, type: "onboarding_completed", raw_input: rawUserInput, interpretation: "Created the bound user's initial identity and planning profile.", updated_files: ["identity.json", "profile.json"] });
+      return json(response, 201, { message: `欢迎你，${displayName}。你的 HumanOS 已建立。`, snapshot: await snapshot() });
     }
     if (request.method === "POST" && request.url === "/api/behavior") {
       let raw = ""; for await (const chunk of request) raw += chunk;

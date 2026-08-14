@@ -208,6 +208,29 @@ const server = http.createServer(async (request, response) => {
       await atomicJson(workspace, "identity.json", identity); await atomicJson(workspace, "profile.json", profile); await appendJsonl(workspace, userId, "history.jsonl", { timestamp: now, type: "onboarding_completed", raw_input: rawUserInput, interpretation: "Created the bound user's initial identity and planning profile.", updated_files: ["identity.json", "profile.json"] });
       return json(response, 201, { message: `欢迎你，${displayName}。你的 HumanOS 已建立。`, snapshot: await snapshot(workspace, userId) });
     }
+    if (request.method === "POST" && request.url === "/api/focus") {
+      const body = await readBody(request); const action = String(body.action || ""); const now = new Date();
+      await ensureWorkspace(workspace, userId);
+      const execution = JSON.parse(await fs.readFile(path.join(workspace, "execution.json"), "utf8"));
+      const tasksDoc = JSON.parse(await fs.readFile(path.join(workspace, "tasks.json"), "utf8"));
+      if (action === "start") {
+        if (execution.current?.status === "running") return json(response, 409, { error: "focus_already_running", message: "已有一个专注会话正在进行" });
+        const taskId = String(body.task_id || ""); const task = tasksDoc.tasks.find((item) => String(item.id || item.task_id) === taskId);
+        if (!task) return json(response, 404, { error: "task_not_found", message: "请选择一个真实任务" });
+        execution.current = { session_id: randomUUID(), task_id: taskId, title: task.title, status: "running", started_at: now.toISOString(), resumed_at: now.toISOString(), elapsed_seconds: 0, planned_minutes: Math.max(5, Math.min(240, Number(body.planned_minutes) || 25)), re_entry_cue: String(task.next_action || "") };
+      } else if (action === "pause" && execution.current?.status === "running") {
+        const resumed = new Date(execution.current.resumed_at || execution.current.started_at).getTime(); execution.current.elapsed_seconds = Number(execution.current.elapsed_seconds || 0) + Math.max(0, Math.floor((now.getTime() - resumed) / 1000)); execution.current.status = "paused"; execution.current.paused_at = now.toISOString(); execution.current.re_entry_cue = String(body.re_entry_cue || execution.current.re_entry_cue || ""); execution.interruptions.push({ session_id: execution.current.session_id, task_id: execution.current.task_id, timestamp: now.toISOString(), reason: String(body.reason || "user_paused"), re_entry_cue: execution.current.re_entry_cue });
+      } else if (action === "resume" && execution.current?.status === "paused") {
+        execution.current.status = "running"; execution.current.resumed_at = now.toISOString(); delete execution.current.paused_at;
+      } else if (action === "complete" && execution.current) {
+        if (execution.current.status === "running") { const resumed = new Date(execution.current.resumed_at || execution.current.started_at).getTime(); execution.current.elapsed_seconds = Number(execution.current.elapsed_seconds || 0) + Math.max(0, Math.floor((now.getTime() - resumed) / 1000)); }
+        const completed = { ...execution.current, status: "completed", completed_at: now.toISOString() }; execution.sessions.push(completed); execution.current = null;
+        const task = tasksDoc.tasks.find((item) => String(item.id || item.task_id) === completed.task_id); if (task && body.complete_task === true) { task.status = "completed"; task.progress = 100; task.updated_at = now.toISOString(); }
+        await atomicJson(workspace, "tasks.json", tasksDoc);
+      } else return json(response, 400, { error: "invalid_focus_transition", message: "当前专注状态不支持该操作" });
+      await atomicJson(workspace, "execution.json", execution); await appendJsonl(workspace, userId, "behavior.jsonl", { timestamp: now.toISOString(), type: `focus_${action}`, payload: { task_id: body.task_id || execution.current?.task_id || null } });
+      return json(response, 200, { execution, snapshot: await snapshot(workspace, userId) });
+    }
     if (request.method === "POST" && request.url === "/api/behavior") { const body = await readBody(request); if (typeof body.type !== "string" || !body.type.trim()) return json(response, 400, { error: "event_type_required" }); await appendJsonl(workspace, userId, "behavior.jsonl", { timestamp: new Date().toISOString(), type: body.type.trim(), payload: body.payload || {} }); return json(response, 201, { saved: true }); }
     json(response, 404, { error: "not_found" });
   } catch (error) { json(response, 500, { error: "runtime_failed", message: error instanceof Error ? error.message : "Unknown error" }); }

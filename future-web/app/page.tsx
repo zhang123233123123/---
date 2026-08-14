@@ -8,11 +8,14 @@ type Session = Record<string, unknown> & { session_id?: string; task_id?: string
 type Plan = Record<string, unknown> & { sessions?: Session[]; rationale?: string; status?: string };
 type Snapshot = {
   identity?: Record<string, unknown>;
+  profile?: Record<string, unknown>;
   state?: Record<string, unknown>;
   tasks?: { tasks?: Task[] };
   plan?: { candidate?: Plan | null; active?: Plan | null; history?: Plan[] };
+  execution?: { current?: Record<string, unknown> | null; sessions?: Record<string, unknown>[]; interruptions?: Record<string, unknown>[] };
 };
 type MobilePanel = "chat" | "calendar" | "tasks";
+type WorkspaceView = "workspace" | "focus" | "profile";
 type OnboardingData = { display_name: string; timezone: string; primary_goal: string; work_style: string; planning_preference: string };
 type AuthUser = { user_id: string; email: string };
 
@@ -29,6 +32,7 @@ export default function Home() {
   const [error, setError] = useState("");
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [mobilePanel, setMobilePanel] = useState<MobilePanel>("chat");
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>("workspace");
   const [checkinOpen, setCheckinOpen] = useState(false);
   const [checkin, setCheckin] = useState({ energy: "", fatigue: "", stress: "", focus_difficulty: "", available_minutes: "", free_text: "" });
   const [onboarding, setOnboarding] = useState<OnboardingData>({ display_name: "", timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai", primary_goal: "", work_style: "", planning_preference: "balanced" });
@@ -147,6 +151,13 @@ export default function Home() {
     try { await fetch("/api/auth/logout", { method: "POST" }); } finally { setAuthUser(null); setSnapshot(null); setMessages([{ from: "os", body: initialMessage }]); setSending(false); }
   }
 
+  async function focusAction(action: string, payload: Record<string, unknown> = {}) {
+    setSending(true); setError("");
+    try { const response = await fetch("/api/focus", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action, ...payload }) }); const body = await response.json(); if (!response.ok) throw new Error(body.message || "无法更新专注状态"); setSnapshot(body.snapshot); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "无法更新专注状态"); }
+    finally { setSending(false); }
+  }
+
   if (!booted) return <Boot onEnter={() => setBooted(true)} />;
   if (loading) return <main className="onboarding-root"><div className="noise"/><div className="onboarding-loading">正在读取你的个人空间…</div></main>;
   if (!authUser) return <AuthScreen disabled={sending} error={error} onSubmit={submitAuth} />;
@@ -157,10 +168,14 @@ export default function Home() {
     <div className="workbench-shell">
       <header className="workbench-topbar">
         <div className="brand"><span className="brand-pixel">H</span><div><b>HUMAN.OS</b><small>PERSONAL WORKSPACE · {String(snapshot?.identity?.display_name || "USER").toUpperCase()}</small></div></div>
+        <nav className="primary-nav"><button className={workspaceView === "workspace" ? "active" : ""} onClick={() => setWorkspaceView("workspace")}>工作台</button><button className={workspaceView === "focus" ? "active" : ""} onClick={() => setWorkspaceView("focus")}>FOCUS</button><button className={workspaceView === "profile" ? "active" : ""} onClick={() => setWorkspaceView("profile")}>个人</button></nav>
         <div className="topbar-actions"><span className="account-email">{authUser.email}</span><button className="logout-button" onClick={() => void logout()} disabled={sending}>退出</button><div className={`agent-status ${sending ? "thinking" : ""}`}><i />{sending ? "CODEX THINKING" : "CODEX ONLINE"}</div></div>
       </header>
 
-      <nav className="mobile-switcher">
+      {workspaceView === "focus" && <FocusPage tasks={tasks} current={snapshot?.execution?.current || null} sessions={snapshot?.execution?.sessions || []} disabled={sending} onAction={(action, payload) => void focusAction(action, payload)} />}
+      {workspaceView === "profile" && <div className="placeholder-view"><b>PROFILE</b><p>个人信息页正在下一步建立。</p></div>}
+
+      {workspaceView === "workspace" && <><nav className="mobile-switcher">
         <MobileButton active={mobilePanel === "chat"} onClick={() => setMobilePanel("chat")}>对话</MobileButton>
         <MobileButton active={mobilePanel === "calendar"} onClick={() => setMobilePanel("calendar")}>日历</MobileButton>
         <MobileButton active={mobilePanel === "tasks"} onClick={() => setMobilePanel("tasks")}>任务</MobileButton>
@@ -198,12 +213,20 @@ export default function Home() {
           </div>
           {selectedTask && <TaskDetail task={selectedTask} disabled={sending} onAction={(text) => void submitMessage(text)} />}
         </aside>
-      </div>
+      </div></>}
     </div>
   </main>;
 }
 
 function Boot({ onEnter }: { onEnter: () => void }) { return <main className="boot-screen"><div className="noise"/><section className="boot-card"><div className="boot-mark"><span>H</span></div><p className="eyebrow">PERSONAL OPERATING SYSTEM</p><h1>HUMAN<span>.OS</span></h1><p className="boot-copy">Conversation, calendar and tasks — one workspace maintained by Codex.</p><div className="boot-meta"><span>NODE / PERSONAL</span><span className="online">● READY</span></div><button className="enter" onClick={onEnter}>ENTER WORKSPACE <b>→</b></button><p className="privacy">PRIVATE MEMORY · CANDIDATE FIRST · CODEX LINK</p></section></main> }
+
+function FocusPage({ tasks, current, sessions, disabled, onAction }: { tasks: Task[]; current: Record<string, unknown> | null; sessions: Record<string, unknown>[]; disabled: boolean; onAction: (action: string, payload?: Record<string, unknown>) => void }) {
+  const [taskId, setTaskId] = useState(""); const [minutes, setMinutes] = useState("25"); const [now, setNow] = useState(() => Date.now());
+  useEffect(() => { if (current?.status !== "running") return; const timer = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(timer); }, [current?.status]);
+  const elapsed = Number(current?.elapsed_seconds || 0) + (current?.status === "running" ? Math.max(0, Math.floor((now - new Date(String(current.resumed_at || current.started_at)).getTime()) / 1000)) : 0);
+  const planned = Number(current?.planned_minutes || minutes || 25) * 60; const remaining = Math.max(0, planned - elapsed); const progress = Math.min(100, planned ? elapsed / planned * 100 : 0);
+  return <section className="focus-page"><div className="focus-main"><header><small>DEEP WORK SESSION</small><h1>{current ? String(current.title || "当前任务") : "准备进入专注"}</h1><p>{current ? String(current.re_entry_cue || "一次只做一件事。") : "选择一项真实任务，为它留出一段不被切断的时间。"}</p></header><div className="focus-clock" style={{ "--focus-progress": `${progress * 3.6}deg` } as React.CSSProperties}><div><strong>{formatDuration(remaining)}</strong><span>{current?.status === "paused" ? "PAUSED" : current ? "FOCUSING" : "READY"}</span></div></div>{!current ? <div className="focus-setup"><label><span>选择任务</span><select value={taskId} onChange={(event) => setTaskId(event.target.value)}><option value="">请选择…</option>{tasks.filter((task) => task.status !== "completed").map((task) => <option key={taskKey(task)} value={taskKey(task)}>{String(task.title || "未命名任务")}</option>)}</select></label><label><span>专注时长</span><select value={minutes} onChange={(event) => setMinutes(event.target.value)}><option value="15">15 分钟</option><option value="25">25 分钟</option><option value="45">45 分钟</option><option value="60">60 分钟</option></select></label><button disabled={disabled || !taskId} onClick={() => onAction("start", { task_id: taskId, planned_minutes: Number(minutes) })}>开始专注 →</button></div> : <div className="focus-controls">{current.status === "running" ? <button disabled={disabled} onClick={() => onAction("pause")}>暂停</button> : <button disabled={disabled} onClick={() => onAction("resume")}>继续</button>}<button className="complete" disabled={disabled} onClick={() => onAction("complete")}>结束本次</button><button className="complete-task" disabled={disabled} onClick={() => onAction("complete", { complete_task: true })}>完成任务</button></div>}</div><aside className="focus-history"><header><small>SESSION LOG</small><b>最近专注</b></header>{sessions.slice(-6).reverse().map((session) => <div className="focus-log" key={String(session.session_id)}><span>{String(session.title || "专注会话")}</span><b>{formatDuration(Number(session.elapsed_seconds || 0))}</b><small>{formatDeadline(session.completed_at)}</small></div>)}{sessions.length === 0 && <Empty title="还没有专注记录" detail="开始第一次专注后，记录会出现在这里。"/>}</aside></section>;
+}
 
 function AuthScreen({ disabled, error, onSubmit }: { disabled: boolean; error: string; onSubmit: (mode: "login" | "register", email: string, password: string) => Promise<void> }) {
   const [mode, setMode] = useState<"login" | "register">("login"); const [email, setEmail] = useState(""); const [password, setPassword] = useState("");
@@ -254,5 +277,6 @@ function taskKey(task: Task) { return String(task.id || task.task_id || task.tit
 function taskTitle(tasks: Task[], id: string) { return tasks.find((task) => taskKey(task) === id)?.title; }
 function formatTime(value: unknown) { if (typeof value !== "string") return "--:--"; const date = new Date(value); return Number.isNaN(date.getTime()) ? value.slice(11, 16) : date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }); }
 function formatDeadline(value: unknown) { if (!value) return "无截止时间"; const date = new Date(String(value)); return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }); }
+function formatDuration(seconds: number) { const safe = Math.max(0, Math.floor(seconds)); return `${String(Math.floor(safe / 60)).padStart(2, "0")}:${String(safe % 60).padStart(2, "0")}`; }
 function localDateKey(date: Date) { const year = date.getFullYear(); const month = String(date.getMonth() + 1).padStart(2, "0"); const day = String(date.getDate()).padStart(2, "0"); return `${year}-${month}-${day}`; }
 function weekDays() { const now = new Date(); const monday = new Date(now); const day = now.getDay() || 7; monday.setDate(now.getDate() - day + 1); monday.setHours(0, 0, 0, 0); return Array.from({ length: 7 }, (_, index) => { const date = new Date(monday); date.setDate(monday.getDate() + index); return date; }); }

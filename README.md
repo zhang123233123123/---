@@ -37,19 +37,23 @@ npm run dev
 In another terminal, start the Codex runtime from the repository root:
 
 ```bash
-HUMANOS_ROOT="$PWD" HUMANOS_DEFAULT_USER=default PORT=8787 node runtime/server.mjs
+HUMANOS_ROOT="$PWD" HUMANOS_SESSION_SECRET="replace-with-a-long-random-secret" PORT=8787 node runtime/server.mjs
 ```
 
-The runtime creates persistent data under `data/users/<user-id>/`. The current
-implementation defaults to one bound user. Before enabling public multi-user
-access, authentication must supply a trusted user ID; user-provided chat text
-must never select a workspace.
+The runtime creates persistent data under `data/users/<user-id>/`. Registration
+creates a UUID-backed workspace, passwords are stored as salted scrypt hashes,
+and an HttpOnly signed session cookie binds every API request to that workspace.
+User-provided chat text never selects a workspace.
 
 ## Runtime API
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/health` | Runtime and agent availability |
+| `GET` | `/api/auth/session` | Current signed-in account |
+| `POST` | `/api/auth/register` | Create an account and isolated workspace |
+| `POST` | `/api/auth/login` | Authenticate and start a session |
+| `POST` | `/api/auth/logout` | Clear the current session |
 | `GET` | `/api/snapshot` | Current structured user state |
 | `GET` | `/api/conversation` | Recent conversation turns |
 | `POST` | `/api/chat` | Start a Codex job |
@@ -72,4 +76,3 @@ cd future-web
 npm run lint
 npm test
 ```
-

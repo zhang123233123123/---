@@ -34,11 +34,19 @@ test("includes first-use onboarding and bound-workspace persistence", async () =
   ]);
 
   assert.match(page, /function Onboarding/);
+  assert.match(page, /function AuthScreen/);
+  assert.match(page, /`\/api\/auth\/\$\{mode\}`/);
+  assert.match(page, /创建账号/);
   assert.match(page, /\/api\/onboarding/);
   assert.match(page, /建立我的 HumanOS/);
   assert.match(page, /onboarding_status !== "active"/);
   assert.match(runtime, /request\.url === "\/api\/onboarding"/);
   assert.match(runtime, /onboarding_completed/);
-  assert.match(runtime, /atomicJson\("identity\.json"/);
-  assert.match(runtime, /atomicJson\("profile\.json"/);
+  assert.match(runtime, /atomicJson\(workspace, "identity\.json"/);
+  assert.match(runtime, /atomicJson\(workspace, "profile\.json"/);
+  assert.match(runtime, /request\.url === "\/api\/auth\/register"/);
+  assert.match(runtime, /request\.url === "\/api\/auth\/login"/);
+  assert.match(runtime, /HttpOnly; SameSite=Strict/);
+  assert.match(runtime, /timingSafeEqual/);
+  assert.match(runtime, /workspaceFor\(userId\)/);
 });

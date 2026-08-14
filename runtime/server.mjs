@@ -2,30 +2,40 @@ import http from "node:http";
 import { execFile, spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 
 const ROOT = process.env.HUMANOS_ROOT || "/root/humanos-app";
-const USER_ID = process.env.HUMANOS_DEFAULT_USER || "default";
 const PORT = Number(process.env.PORT || 8787);
-const workspace = path.join(ROOT, "data", "users", USER_ID);
+const SESSION_SECRET = process.env.HUMANOS_SESSION_SECRET || randomBytes(32).toString("hex");
+const ACCOUNTS_ROOT = path.join(ROOT, "accounts");
+const USERS_ROOT = path.join(ROOT, "data", "users");
 const skillRoot = path.join(ROOT, "skills", "humanos-personal-agent");
 const jobs = new Map();
 const execFileAsync = promisify(execFile);
+const scryptAsync = promisify(scrypt);
 
-const defaults = {
-  identity: { user_id: USER_ID, display_name: "", timezone: "Asia/Shanghai", created_at: null, onboarding_status: "not_started" },
-  profile: { raw_user_input: {}, structured_profile: {}, confirmed_preferences: [], candidate_observations: [], updated_at: null },
-  state: { reported_at: null, valid_until: null, source: "default", energy: null, focus: null, focus_difficulty: null, fatigue: null, stress: null, available_minutes: null, environment: "", free_text: "" },
-  tasks: { tasks: [] },
-  plan: { candidate: null, active: null, history: [] },
-  execution: { current: null, sessions: [], interruptions: [] },
-  memory: { candidate_observations: [], confirmed_patterns: [], rejected_patterns: [] },
-};
+if (!process.env.HUMANOS_SESSION_SECRET) console.warn("HUMANOS_SESSION_SECRET is unset; sessions will reset when the runtime restarts.");
 
-async function ensureWorkspace() {
+function workspaceFor(userId) {
+  if (!/^[a-f0-9-]{36}$/.test(userId)) throw new Error("Invalid bound user ID");
+  return path.join(USERS_ROOT, userId);
+}
+
+function defaultsFor(userId) {
+  return {
+    identity: { user_id: userId, display_name: "", timezone: "Asia/Shanghai", created_at: null, onboarding_status: "not_started" },
+    profile: { raw_user_input: {}, structured_profile: {}, work_rhythm: {}, confirmed_preferences: [], candidate_observations: [], updated_at: null },
+    state: { reported_at: null, valid_until: null, source: "default", energy: null, focus: null, focus_difficulty: null, fatigue: null, stress: null, available_minutes: null, environment: "", free_text: "" },
+    tasks: { tasks: [] }, plan: { candidate: null, active: null, history: [] },
+    execution: { current: null, sessions: [], interruptions: [] },
+    memory: { candidate_observations: [], confirmed_patterns: [], rejected_patterns: [] },
+  };
+}
+
+async function ensureWorkspace(workspace, userId) {
   await fs.mkdir(workspace, { recursive: true });
-  for (const [name, value] of Object.entries(defaults)) {
+  for (const [name, value] of Object.entries(defaultsFor(userId))) {
     const file = path.join(workspace, `${name}.json`);
     try { await fs.access(file); } catch { await fs.writeFile(file, `${JSON.stringify(value, null, 2)}\n`); }
   }
@@ -35,42 +45,33 @@ async function ensureWorkspace() {
   }
 }
 
-async function appendJsonl(name, value) {
-  await ensureWorkspace();
+async function appendJsonl(workspace, userId, name, value) {
+  await ensureWorkspace(workspace, userId);
   await fs.appendFile(path.join(workspace, name), `${JSON.stringify(value)}\n`, "utf8");
 }
 
-async function atomicJson(name, value) {
+async function atomicJson(workspace, name, value) {
   const target = path.join(workspace, name);
   const temporary = `${target}.${randomUUID()}.tmp`;
   await fs.writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
   await fs.rename(temporary, target);
 }
 
-async function planningContext() {
-  const script = path.join(skillRoot, "scripts", "build_planning_context.py");
-  const { stdout } = await execFileAsync("python3", [script, workspace], { maxBuffer: 2_000_000 });
-  return stdout.trim();
-}
-
-async function snapshot() {
-  await ensureWorkspace();
-  const entries = await Promise.all(Object.keys(defaults).map(async (name) => [name, JSON.parse(await fs.readFile(path.join(workspace, `${name}.json`), "utf8"))]));
+async function snapshot(workspace, userId) {
+  await ensureWorkspace(workspace, userId);
+  const entries = await Promise.all(Object.keys(defaultsFor(userId)).map(async (name) => [name, JSON.parse(await fs.readFile(path.join(workspace, `${name}.json`), "utf8"))]));
   return Object.fromEntries(entries);
 }
 
-async function runCodex(message) {
-  const context = await planningContext();
+async function runCodex(message, workspace) {
+  const script = path.join(skillRoot, "scripts", "build_planning_context.py");
+  const { stdout: context } = await execFileAsync("python3", [script, workspace], { maxBuffer: 2_000_000 });
   return new Promise((resolve, reject) => {
-    const prompt = `Use the humanos-personal-agent skill.\nCURRENT_USER_WORKSPACE=${workspace}\nDETERMINISTIC_PLANNING_CONTEXT=${context}\nThe user said:\n${message}\nUse the complete planning context, including every open task, active session, confirmed preference and fresh self-reported state. If the state is stale and energy affects the decision, ask for a check-in instead of guessing. Update only appropriate files inside CURRENT_USER_WORKSPACE. Planning changes must remain candidate until explicit confirmation. Return JSON following the skill response contract.`;
-    // The user's directory is the writable root. Codex can fully maintain that
-    // workspace without receiving write access to application or system files.
+    const prompt = `Use the humanos-personal-agent skill.\nCURRENT_USER_WORKSPACE=${workspace}\nDETERMINISTIC_PLANNING_CONTEXT=${context.trim()}\nThe user said:\n${message}\nUse the complete planning context, including every open task, active session, confirmed preference and fresh self-reported state. If the state is stale and energy affects the decision, ask for a check-in instead of guessing. Update only appropriate files inside CURRENT_USER_WORKSPACE. Planning changes must remain candidate until explicit confirmation. Return JSON following the skill response contract.`;
     const child = spawn("codex", ["exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "--ephemeral", "-C", workspace, prompt], { cwd: workspace, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "", stderr = "";
     const timer = setTimeout(() => { child.kill("SIGTERM"); reject(new Error("Codex timed out")); }, 150000);
-    child.stdout.on("data", (chunk) => stdout += chunk);
-    child.stderr.on("data", (chunk) => stderr += chunk);
-    child.on("error", reject);
+    child.stdout.on("data", (chunk) => stdout += chunk); child.stderr.on("data", (chunk) => stderr += chunk); child.on("error", reject);
     child.on("close", (code) => {
       clearTimeout(timer);
       if (code !== 0) return reject(new Error(stderr.trim() || `Codex exited ${code}`));
@@ -81,80 +82,133 @@ async function runCodex(message) {
   });
 }
 
+async function readBody(request) {
+  let raw = "";
+  for await (const chunk of request) { raw += chunk; if (raw.length > 1_000_000) throw new Error("Request body too large"); }
+  return JSON.parse(raw || "{}");
+}
+
+async function readAccounts() {
+  await fs.mkdir(ACCOUNTS_ROOT, { recursive: true });
+  try { return JSON.parse(await fs.readFile(path.join(ACCOUNTS_ROOT, "index.json"), "utf8")); } catch { return { accounts: [] }; }
+}
+
+async function writeAccounts(value) {
+  await fs.mkdir(ACCOUNTS_ROOT, { recursive: true });
+  const target = path.join(ACCOUNTS_ROOT, "index.json");
+  const temporary = `${target}.${randomUUID()}.tmp`;
+  await fs.writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  await fs.rename(temporary, target);
+}
+
+async function passwordRecord(password) {
+  const salt = randomBytes(16).toString("hex");
+  const derived = await scryptAsync(password, salt, 64);
+  return { salt, hash: Buffer.from(derived).toString("hex") };
+}
+
+async function passwordMatches(password, account) {
+  const derived = Buffer.from(await scryptAsync(password, account.password_salt, 64));
+  const expected = Buffer.from(account.password_hash, "hex");
+  return derived.length === expected.length && timingSafeEqual(derived, expected);
+}
+
+function sessionToken(userId) {
+  const payload = Buffer.from(JSON.stringify({ user_id: userId, exp: Date.now() + 30 * 24 * 60 * 60 * 1000 })).toString("base64url");
+  const signature = createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  return `${payload}.${signature}`;
+}
+
+function sessionUser(request) {
+  const cookieName = "humanos_session=";
+  const token = String(request.headers.cookie || "").split(";").map((item) => item.trim()).find((item) => item.startsWith(cookieName))?.slice(cookieName.length);
+  if (!token) return null;
+  const [payload, signature] = token.split(".");
+  if (!payload || !signature) return null;
+  const expected = createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  const givenBuffer = Buffer.from(signature); const expectedBuffer = Buffer.from(expected);
+  if (givenBuffer.length !== expectedBuffer.length || !timingSafeEqual(givenBuffer, expectedBuffer)) return null;
+  try { const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")); return parsed.exp > Date.now() ? parsed.user_id : null; } catch { return null; }
+}
+
+function setSession(response, token) {
+  const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
+  response.setHeader("set-cookie", `humanos_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000${secure}`);
+}
+
+function clearSession(response) {
+  response.setHeader("set-cookie", "humanos_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+}
+
 function json(response, status, body) {
   const payload = JSON.stringify(body);
-  response.writeHead(status, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(payload) });
+  response.writeHead(status, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(payload), "cache-control": "no-store" });
   response.end(payload);
 }
 
 const server = http.createServer(async (request, response) => {
   try {
-    if (request.method === "GET" && request.url === "/api/snapshot") return json(response, 200, { snapshot: await snapshot() });
-    if (request.method === "GET" && request.url === "/api/health") return json(response, 200, { ok: true, agent: "codex", user: USER_ID });
+    if (request.method === "GET" && request.url === "/api/health") return json(response, 200, { ok: true, agent: "codex" });
+    if (request.method === "POST" && request.url === "/api/auth/register") {
+      const body = await readBody(request); const email = String(body.email || "").trim().toLowerCase(); const password = String(body.password || "");
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return json(response, 400, { error: "invalid_email", message: "请输入有效邮箱" });
+      if (password.length < 8 || password.length > 128) return json(response, 400, { error: "invalid_password", message: "密码需要 8–128 个字符" });
+      const accounts = await readAccounts();
+      if (accounts.accounts.some((account) => account.email === email)) return json(response, 409, { error: "email_exists", message: "该邮箱已注册" });
+      const userId = randomUUID(); const passwordData = await passwordRecord(password); const createdAt = new Date().toISOString();
+      accounts.accounts.push({ user_id: userId, email, password_salt: passwordData.salt, password_hash: passwordData.hash, created_at: createdAt });
+      await writeAccounts(accounts); const workspace = workspaceFor(userId); await ensureWorkspace(workspace, userId);
+      setSession(response, sessionToken(userId));
+      return json(response, 201, { user: { user_id: userId, email }, snapshot: await snapshot(workspace, userId) });
+    }
+    if (request.method === "POST" && request.url === "/api/auth/login") {
+      const body = await readBody(request); const email = String(body.email || "").trim().toLowerCase(); const password = String(body.password || "");
+      const accounts = await readAccounts(); const account = accounts.accounts.find((item) => item.email === email);
+      if (!account || !(await passwordMatches(password, account))) return json(response, 401, { error: "invalid_credentials", message: "邮箱或密码不正确" });
+      setSession(response, sessionToken(account.user_id)); const workspace = workspaceFor(account.user_id);
+      return json(response, 200, { user: { user_id: account.user_id, email }, snapshot: await snapshot(workspace, account.user_id) });
+    }
+    if (request.method === "POST" && request.url === "/api/auth/logout") { clearSession(response); return json(response, 200, { logged_out: true }); }
+    const userId = sessionUser(request);
+    if (!userId) return json(response, 401, { error: "authentication_required", message: "请先登录" });
+    const workspace = workspaceFor(userId);
+    if (request.method === "GET" && request.url === "/api/auth/session") {
+      const accounts = await readAccounts(); const account = accounts.accounts.find((item) => item.user_id === userId);
+      return account ? json(response, 200, { user: { user_id: userId, email: account.email } }) : json(response, 401, { error: "account_not_found" });
+    }
+    if (request.method === "GET" && request.url === "/api/snapshot") return json(response, 200, { snapshot: await snapshot(workspace, userId) });
     if (request.method === "GET" && request.url === "/api/conversation") {
-      await ensureWorkspace();
-      const lines = (await fs.readFile(path.join(workspace, "conversation.jsonl"), "utf8")).trim().split("\n").filter(Boolean).slice(-100);
+      await ensureWorkspace(workspace, userId); const lines = (await fs.readFile(path.join(workspace, "conversation.jsonl"), "utf8")).trim().split("\n").filter(Boolean).slice(-100);
       return json(response, 200, { turns: lines.map((line) => JSON.parse(line)) });
     }
     if (request.method === "GET" && request.url?.startsWith("/api/jobs")) {
-      const id = new URL(request.url, "http://localhost").searchParams.get("id");
-      const job = id ? jobs.get(id) : null;
-      return job ? json(response, 200, { job }) : json(response, 404, { error: "job_not_found" });
+      const id = new URL(request.url, "http://localhost").searchParams.get("id"); const job = id ? jobs.get(id) : null;
+      return job && job.user_id === userId ? json(response, 200, { job: { ...job, user_id: undefined } }) : json(response, 404, { error: "job_not_found" });
     }
     if (request.method === "POST" && request.url === "/api/chat") {
-      let raw = "";
-      for await (const chunk of request) raw += chunk;
-      const body = JSON.parse(raw || "{}");
-      if (typeof body.message !== "string" || !body.message.trim()) return json(response, 400, { error: "message_required" });
-      const id = randomUUID();
-      await appendJsonl("conversation.jsonl", { timestamp: new Date().toISOString(), job_id: id, role: "user", content: body.message.trim() });
-      jobs.set(id, { id, status: "running", created_at: new Date().toISOString() });
-      runCodex(body.message.trim()).then(async (result) => {
-        await appendJsonl("conversation.jsonl", { timestamp: new Date().toISOString(), job_id: id, role: "assistant", content: result.message || result.user_message || "已更新你的个人空间。", response: result });
-        jobs.set(id, { id, status: "completed", response: result, snapshot: await snapshot() });
-      }).catch((error) => {
-        console.error(`[codex-job:${id}]`, error);
-        jobs.set(id, { id, status: "failed", message: error instanceof Error ? error.message : "Codex failed" });
-      });
+      const body = await readBody(request); if (typeof body.message !== "string" || !body.message.trim()) return json(response, 400, { error: "message_required" });
+      const id = randomUUID(); await appendJsonl(workspace, userId, "conversation.jsonl", { timestamp: new Date().toISOString(), job_id: id, role: "user", content: body.message.trim() });
+      jobs.set(id, { id, user_id: userId, status: "running", created_at: new Date().toISOString() });
+      runCodex(body.message.trim(), workspace).then(async (result) => { await appendJsonl(workspace, userId, "conversation.jsonl", { timestamp: new Date().toISOString(), job_id: id, role: "assistant", content: result.message || result.user_message || "已更新你的个人空间。", response: result }); jobs.set(id, { id, user_id: userId, status: "completed", response: result, snapshot: await snapshot(workspace, userId) }); }).catch((error) => { console.error(`[codex-job:${id}]`, error); jobs.set(id, { id, user_id: userId, status: "failed", message: error instanceof Error ? error.message : "Codex failed" }); });
       return json(response, 202, { job: { id, status: "running" } });
     }
     if (request.method === "POST" && request.url === "/api/state-checkin") {
-      let raw = ""; for await (const chunk of request) raw += chunk;
-      const body = JSON.parse(raw || "{}");
-      const numeric = (name, max) => body[name] === null || body[name] === undefined || body[name] === "" ? null : Math.max(0, Math.min(max, Number(body[name])));
-      const now = new Date(); const validUntil = new Date(now.getTime() + 6 * 60 * 60 * 1000);
+      const body = await readBody(request); const numeric = (name, max) => body[name] === null || body[name] === undefined || body[name] === "" ? null : Math.max(0, Math.min(max, Number(body[name]))); const now = new Date(); const validUntil = new Date(now.getTime() + 6 * 60 * 60 * 1000);
       const state = { reported_at: now.toISOString(), valid_until: validUntil.toISOString(), source: "user_self_report", energy: numeric("energy", 100), focus: numeric("focus", 10), focus_difficulty: numeric("focus_difficulty", 10), fatigue: numeric("fatigue", 10), stress: numeric("stress", 10), available_minutes: numeric("available_minutes", 1440), environment: String(body.environment || ""), free_text: String(body.free_text || "") };
-      await atomicJson("state.json", state);
-      await appendJsonl("behavior.jsonl", { timestamp: now.toISOString(), type: "state_checkin", payload: state });
-      return json(response, 200, { state, snapshot: await snapshot() });
+      await atomicJson(workspace, "state.json", state); await appendJsonl(workspace, userId, "behavior.jsonl", { timestamp: now.toISOString(), type: "state_checkin", payload: state }); return json(response, 200, { state, snapshot: await snapshot(workspace, userId) });
     }
     if (request.method === "POST" && request.url === "/api/onboarding") {
-      let raw = ""; for await (const chunk of request) raw += chunk;
-      const body = JSON.parse(raw || "{}");
-      const displayName = String(body.display_name || "").trim();
-      const timezone = String(body.timezone || "Asia/Shanghai").trim();
+      const body = await readBody(request); const displayName = String(body.display_name || "").trim(); const timezone = String(body.timezone || "Asia/Shanghai").trim();
       if (!displayName) return json(response, 400, { error: "display_name_required", message: "请填写你希望使用的名字" });
       if (displayName.length > 60) return json(response, 400, { error: "display_name_too_long", message: "名字请控制在 60 个字符以内" });
       try { new Intl.DateTimeFormat("en-US", { timeZone: timezone }); } catch { return json(response, 400, { error: "invalid_timezone", message: "时区格式无效" }); }
-      await ensureWorkspace();
-      const now = new Date().toISOString();
-      const currentIdentity = JSON.parse(await fs.readFile(path.join(workspace, "identity.json"), "utf8"));
-      const currentProfile = JSON.parse(await fs.readFile(path.join(workspace, "profile.json"), "utf8"));
+      await ensureWorkspace(workspace, userId); const now = new Date().toISOString(); const currentIdentity = JSON.parse(await fs.readFile(path.join(workspace, "identity.json"), "utf8")); const currentProfile = JSON.parse(await fs.readFile(path.join(workspace, "profile.json"), "utf8"));
       const rawUserInput = { display_name: displayName, timezone, primary_goal: String(body.primary_goal || "").trim(), work_style: String(body.work_style || "").trim(), planning_preference: String(body.planning_preference || "balanced").trim() };
-      const identity = { ...currentIdentity, display_name: displayName, timezone, created_at: currentIdentity.created_at || now, onboarding_status: "active" };
-      const profile = { ...currentProfile, raw_user_input: { ...(currentProfile.raw_user_input || {}), onboarding: rawUserInput }, structured_profile: { ...(currentProfile.structured_profile || {}), primary_goal: rawUserInput.primary_goal, work_style: rawUserInput.work_style, planning_preference: rawUserInput.planning_preference }, updated_at: now };
-      await atomicJson("identity.json", identity);
-      await atomicJson("profile.json", profile);
-      await appendJsonl("history.jsonl", { timestamp: now, type: "onboarding_completed", raw_input: rawUserInput, interpretation: "Created the bound user's initial identity and planning profile.", updated_files: ["identity.json", "profile.json"] });
-      return json(response, 201, { message: `欢迎你，${displayName}。你的 HumanOS 已建立。`, snapshot: await snapshot() });
+      const identity = { ...currentIdentity, display_name: displayName, timezone, created_at: currentIdentity.created_at || now, onboarding_status: "active" }; const profile = { ...currentProfile, raw_user_input: { ...(currentProfile.raw_user_input || {}), onboarding: rawUserInput }, structured_profile: { ...(currentProfile.structured_profile || {}), primary_goal: rawUserInput.primary_goal, work_style: rawUserInput.work_style, planning_preference: rawUserInput.planning_preference }, updated_at: now };
+      await atomicJson(workspace, "identity.json", identity); await atomicJson(workspace, "profile.json", profile); await appendJsonl(workspace, userId, "history.jsonl", { timestamp: now, type: "onboarding_completed", raw_input: rawUserInput, interpretation: "Created the bound user's initial identity and planning profile.", updated_files: ["identity.json", "profile.json"] });
+      return json(response, 201, { message: `欢迎你，${displayName}。你的 HumanOS 已建立。`, snapshot: await snapshot(workspace, userId) });
     }
-    if (request.method === "POST" && request.url === "/api/behavior") {
-      let raw = ""; for await (const chunk of request) raw += chunk;
-      const body = JSON.parse(raw || "{}");
-      if (typeof body.type !== "string" || !body.type.trim()) return json(response, 400, { error: "event_type_required" });
-      await appendJsonl("behavior.jsonl", { timestamp: new Date().toISOString(), type: body.type.trim(), payload: body.payload || {} });
-      return json(response, 201, { saved: true });
-    }
+    if (request.method === "POST" && request.url === "/api/behavior") { const body = await readBody(request); if (typeof body.type !== "string" || !body.type.trim()) return json(response, 400, { error: "event_type_required" }); await appendJsonl(workspace, userId, "behavior.jsonl", { timestamp: new Date().toISOString(), type: body.type.trim(), payload: body.payload || {} }); return json(response, 201, { saved: true }); }
     json(response, 404, { error: "not_found" });
   } catch (error) { json(response, 500, { error: "runtime_failed", message: error instanceof Error ? error.message : "Unknown error" }); }
 });

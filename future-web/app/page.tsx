@@ -14,11 +14,13 @@ type Snapshot = {
 };
 type MobilePanel = "chat" | "calendar" | "tasks";
 type OnboardingData = { display_name: string; timezone: string; primary_goal: string; work_style: string; planning_preference: string };
+type AuthUser = { user_id: string; email: string };
 
 const initialMessage = "早上好。我已经准备好和你一起安排今天。你想先处理哪件事？";
 
 export default function Home() {
   const [booted, setBooted] = useState(false);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [messages, setMessages] = useState<Message[]>([{ from: "os", body: initialMessage }]);
   const [input, setInput] = useState("");
@@ -34,6 +36,10 @@ export default function Home() {
   async function loadSnapshot() {
     setLoading(true);
     try {
+      const session = await fetch("/api/auth/session", { cache: "no-store" });
+      if (session.status === 401) { setAuthUser(null); setSnapshot(null); setError(""); return; }
+      if (!session.ok) throw new Error("无法检查登录状态");
+      setAuthUser((await session.json()).user);
       const [response, conversation] = await Promise.all([fetch("/api/snapshot", { cache: "no-store" }), fetch("/api/conversation", { cache: "no-store" })]);
       if (!response.ok) throw new Error("无法读取个人空间");
       const body = await response.json();
@@ -126,8 +132,24 @@ export default function Home() {
     finally { setSending(false); }
   }
 
+  async function submitAuth(mode: "login" | "register", email: string, password: string) {
+    setSending(true); setError("");
+    try {
+      const response = await fetch(`/api/auth/${mode}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email, password }) });
+      const body = await response.json(); if (!response.ok) throw new Error(body.message || (mode === "login" ? "登录失败" : "注册失败"));
+      setAuthUser(body.user); setSnapshot(body.snapshot); setMessages([{ from: "os", body: mode === "register" ? "账号已建立。接下来，请完成你的个人资料。" : initialMessage }]);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "请重试"); }
+    finally { setSending(false); }
+  }
+
+  async function logout() {
+    setSending(true);
+    try { await fetch("/api/auth/logout", { method: "POST" }); } finally { setAuthUser(null); setSnapshot(null); setMessages([{ from: "os", body: initialMessage }]); setSending(false); }
+  }
+
   if (!booted) return <Boot onEnter={() => setBooted(true)} />;
   if (loading) return <main className="onboarding-root"><div className="noise"/><div className="onboarding-loading">正在读取你的个人空间…</div></main>;
+  if (!authUser) return <AuthScreen disabled={sending} error={error} onSubmit={submitAuth} />;
   if (snapshot?.identity?.onboarding_status !== "active") return <Onboarding values={onboarding} disabled={sending} error={error} onChange={(name, value) => setOnboarding((current) => ({ ...current, [name]: value }))} onSubmit={submitOnboarding} />;
 
   return <main className="workbench-root">
@@ -135,7 +157,7 @@ export default function Home() {
     <div className="workbench-shell">
       <header className="workbench-topbar">
         <div className="brand"><span className="brand-pixel">H</span><div><b>HUMAN.OS</b><small>PERSONAL WORKSPACE · {String(snapshot?.identity?.display_name || "USER").toUpperCase()}</small></div></div>
-        <div className={`agent-status ${sending ? "thinking" : ""}`}><i />{sending ? "CODEX THINKING" : "CODEX ONLINE"}</div>
+        <div className="topbar-actions"><span className="account-email">{authUser.email}</span><button className="logout-button" onClick={() => void logout()} disabled={sending}>退出</button><div className={`agent-status ${sending ? "thinking" : ""}`}><i />{sending ? "CODEX THINKING" : "CODEX ONLINE"}</div></div>
       </header>
 
       <nav className="mobile-switcher">
@@ -182,6 +204,12 @@ export default function Home() {
 }
 
 function Boot({ onEnter }: { onEnter: () => void }) { return <main className="boot-screen"><div className="noise"/><section className="boot-card"><div className="boot-mark"><span>H</span></div><p className="eyebrow">PERSONAL OPERATING SYSTEM</p><h1>HUMAN<span>.OS</span></h1><p className="boot-copy">Conversation, calendar and tasks — one workspace maintained by Codex.</p><div className="boot-meta"><span>NODE / PERSONAL</span><span className="online">● READY</span></div><button className="enter" onClick={onEnter}>ENTER WORKSPACE <b>→</b></button><p className="privacy">PRIVATE MEMORY · CANDIDATE FIRST · CODEX LINK</p></section></main> }
+
+function AuthScreen({ disabled, error, onSubmit }: { disabled: boolean; error: string; onSubmit: (mode: "login" | "register", email: string, password: string) => Promise<void> }) {
+  const [mode, setMode] = useState<"login" | "register">("login"); const [email, setEmail] = useState(""); const [password, setPassword] = useState("");
+  function submit(event: FormEvent) { event.preventDefault(); void onSubmit(mode, email, password); }
+  return <main className="auth-root"><div className="noise"/><section className="auth-shell"><div className="auth-visual"><div className="brand"><span className="brand-pixel">H</span><div><b>HUMAN.OS</b><small>SECURE PERSONAL NODE</small></div></div><div><p className="eyebrow">YOUR TIME · YOUR MEMORY</p><h1>你的每一天，<br/><em>都从这里开始。</em></h1><p>HumanOS 会在独立的私人空间中，记住你的任务、节奏与计划。</p></div><div className="auth-signal"><span>● ENCRYPTED SESSION</span><span>PRIVATE WORKSPACE</span></div></div><div className="auth-panel"><div className="auth-tabs"><button className={mode === "login" ? "active" : ""} onClick={() => setMode("login")}>登录</button><button className={mode === "register" ? "active" : ""} onClick={() => setMode("register")}>注册</button></div><div className="auth-heading"><small>{mode === "login" ? "WELCOME BACK" : "CREATE YOUR NODE"}</small><h2>{mode === "login" ? "继续你的计划" : "建立个人账号"}</h2><p>{mode === "login" ? "登录后返回你的任务、日历和记忆。" : "每个账号都拥有完全独立的 HumanOS 空间。"}</p></div><form className="auth-form" onSubmit={submit}><label><span>邮箱</span><input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} placeholder="name@example.com"/></label><label><span>密码</span><input type="password" autoComplete={mode === "login" ? "current-password" : "new-password"} minLength={8} maxLength={128} required value={password} onChange={(event) => setPassword(event.target.value)} placeholder={mode === "register" ? "至少 8 个字符" : "输入你的密码"}/></label>{error && <p className="onboarding-error">{error}</p>}<button className="auth-submit" disabled={disabled}>{disabled ? "正在验证…" : mode === "login" ? "进入 HUMAN.OS  →" : "创建账号  →"}</button></form><p className="auth-switch">{mode === "login" ? "还没有账号？" : "已经有账号？"}<button onClick={() => setMode(mode === "login" ? "register" : "login")}>{mode === "login" ? "立即注册" : "返回登录"}</button></p></div></section></main>;
+}
 
 function Onboarding({ values, disabled, error, onChange, onSubmit }: { values: OnboardingData; disabled: boolean; error: string; onChange: (name: keyof OnboardingData, value: string) => void; onSubmit: (event: FormEvent) => void }) {
   const options = [["balanced", "平衡", "重点与余量兼顾"], ["structured", "紧凑", "明确、结构化"], ["gentle", "宽松", "更多缓冲时间"]];

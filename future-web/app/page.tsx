@@ -165,6 +165,13 @@ export default function Home() {
     finally { setSending(false); }
   }
 
+  async function moveCalendarSession(sessionId: string, targetDate: string) {
+    setSending(true); setError("");
+    try { const response = await fetch("/api/calendar/move", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ session_id: sessionId, target_date: targetDate }) }); const body = await response.json(); if (!response.ok) throw new Error(body.message || "无法移动日历任务"); setSnapshot(body.snapshot); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "无法移动日历任务"); }
+    finally { setSending(false); }
+  }
+
   if (!booted) return <Boot onEnter={() => setBooted(true)} />;
   if (loading) return <main className="onboarding-root"><div className="noise"/><div className="onboarding-loading">正在读取你的个人空间…</div></main>;
   if (!authUser) return <AuthScreen disabled={sending} error={error} onSubmit={submitAuth} />;
@@ -207,7 +214,7 @@ export default function Home() {
         <section className={`calendar-column mobile-${mobilePanel}`}>
           <PanelTitle eyebrow="WEEK MAP" title="本周日历" trailing={candidate ? "候选待确认" : active ? "计划已生效" : "尚未排期"} />
           {candidate && <CandidateBar plan={candidate} disabled={sending} onConfirm={() => { void recordBehavior("plan_confirm_requested", { version: candidate.version }); void submitMessage("确认当前候选计划并使其生效"); }} onRevise={() => { void recordBehavior("plan_revision_requested", { version: candidate.version }); setInput("我想修改当前候选计划："); setMobilePanel("chat"); }} onCancel={() => { void recordBehavior("plan_cancel_requested", { version: candidate.version }); void submitMessage("取消当前候选计划，不要修改已生效计划"); }} />}
-          <Calendar active={active} candidate={candidate} tasks={tasks} loading={loading} onSelectTask={(id) => { setSelectedTaskId(id); setMobilePanel("tasks"); }} />
+          <Calendar active={active} candidate={candidate} tasks={tasks} loading={loading} disabled={sending} onMove={(sessionId, targetDate) => void moveCalendarSession(sessionId, targetDate)} onSelectTask={(id) => { setSelectedTaskId(id); setMobilePanel("tasks"); }} />
           <div className="calendar-legend"><span><i className="active-dot"/>已生效</span><span><i className="candidate-dot"/>候选计划</span></div>
           {(candidate || active) && <div className="planning-basis"><b>本次安排依据</b><span>{String((candidate || active)?.rationale || "任务、截止时间、现有日历与最新有效状态")}</span></div>}
         </section>
@@ -267,7 +274,8 @@ function CheckinField({ label, name, value, onChange }: { label: string; name: s
 
 function CandidateBar({ plan, disabled, onConfirm, onRevise, onCancel }: { plan: Plan; disabled: boolean; onConfirm: () => void; onRevise: () => void; onCancel: () => void }) { return <div className="candidate-bar"><div><b>候选计划尚未生效</b><p>{String(plan.rationale || "请确认后再写入正式日历。")}</p></div><div><button disabled={disabled} onClick={onConfirm}>确认计划</button><button disabled={disabled} onClick={onRevise}>要求修改</button><button disabled={disabled} onClick={onCancel}>取消</button></div></div> }
 
-function Calendar({ active, candidate, tasks, loading, onSelectTask }: { active: Plan | null; candidate: Plan | null; tasks: Task[]; loading: boolean; onSelectTask: (id: string) => void }) {
+function Calendar({ active, candidate, tasks, loading, disabled, onMove, onSelectTask }: { active: Plan | null; candidate: Plan | null; tasks: Task[]; loading: boolean; disabled: boolean; onMove: (sessionId: string, targetDate: string) => void; onSelectTask: (id: string) => void }) {
+  const [dragging, setDragging] = useState<string | null>(null); const [dropTarget, setDropTarget] = useState<string | null>(null);
   const sessions = useMemo(() => [
     ...((active?.sessions || []).map((session) => ({ ...session, layer: "active" }))),
     ...((candidate?.sessions || []).map((session) => ({ ...session, layer: "candidate" }))),
@@ -278,7 +286,7 @@ function Calendar({ active, candidate, tasks, loading, onSelectTask }: { active:
     {week.map((date) => {
       const dateKey = localDateKey(date);
       const daySessions = sessions.filter((session) => typeof session.start === "string" && session.start.slice(0, 10) === dateKey);
-      return <div className="calendar-day" key={dateKey}><header><span>{date.toLocaleDateString("zh-CN", { weekday: "short" })}</span><b>{date.getDate()}</b></header><div className="day-events">{daySessions.map((session) => <button className={`calendar-event ${session.layer}`} key={String(session.session_id || `${session.title}-${session.start}`)} onClick={() => { const id = String(session.task_id || ""); if (id) onSelectTask(id); }}><time>{formatTime(session.start)}–{formatTime(session.end)}</time><strong>{String(session.title || taskTitle(tasks, String(session.task_id || "")) || "计划时段")}</strong><small>{session.layer === "candidate" ? "待确认" : String(session.status || "scheduled")}</small></button>)}{daySessions.length === 0 && <span className="free-day">空闲</span>}</div></div>;
+      return <div className={`calendar-day ${dropTarget === dateKey ? "drop-target" : ""}`} key={dateKey} onDragOver={(event) => { if (!disabled) { event.preventDefault(); setDropTarget(dateKey); } }} onDragLeave={() => setDropTarget(null)} onDrop={(event) => { event.preventDefault(); const sessionId = event.dataTransfer.getData("text/humanos-session") || dragging; setDropTarget(null); setDragging(null); if (sessionId) onMove(sessionId, dateKey); }}><header><span>{date.toLocaleDateString("zh-CN", { weekday: "short" })}</span><b>{date.getDate()}</b></header><div className="day-events">{daySessions.map((session) => <button draggable={!disabled} className={`calendar-event ${session.layer} ${dragging === session.session_id ? "dragging" : ""}`} key={String(session.session_id || `${session.title}-${session.start}`)} onDragStart={(event) => { const id = String(session.session_id || ""); setDragging(id); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/humanos-session", id); }} onDragEnd={() => { setDragging(null); setDropTarget(null); }} onClick={() => { const id = String(session.task_id || ""); if (id) onSelectTask(id); }}><time>{formatTime(session.start)}–{formatTime(session.end)}</time><strong>{String(session.title || taskTitle(tasks, String(session.task_id || "")) || "计划时段")}</strong><small>{session.layer === "candidate" ? "待确认 · 可拖动" : `${String(session.status || "scheduled")} · 可拖动`}</small></button>)}{daySessions.length === 0 && <span className="free-day">{dropTarget === dateKey ? "放到这一天" : "空闲"}</span>}</div></div>;
     })}
   </div>;
 }

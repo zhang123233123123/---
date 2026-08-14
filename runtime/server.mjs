@@ -242,6 +242,21 @@ const server = http.createServer(async (request, response) => {
       await atomicJson(workspace, "identity.json", identity); await atomicJson(workspace, "profile.json", profile); await appendJsonl(workspace, userId, "history.jsonl", { timestamp: now, type: "profile_updated", raw_input: rawUpdate, interpretation: "Updated self-reported profile fields.", updated_files: ["identity.json", "profile.json"] });
       return json(response, 200, { message: "个人信息已保存", snapshot: await snapshot(workspace, userId) });
     }
+    if (request.method === "POST" && request.url === "/api/calendar/move") {
+      const body = await readBody(request); const sessionId = String(body.session_id || ""); const targetDate = String(body.target_date || ""); const now = new Date().toISOString();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) return json(response, 400, { error: "invalid_target_date", message: "目标日期无效" });
+      await ensureWorkspace(workspace, userId); const planDoc = JSON.parse(await fs.readFile(path.join(workspace, "plan.json"), "utf8")); const previous = structuredClone(planDoc); const source = planDoc.candidate || planDoc.active;
+      if (!source) return json(response, 404, { error: "plan_not_found", message: "当前没有可移动的计划" });
+      const candidate = structuredClone(planDoc.candidate || { ...source, status: "candidate", version: Number(source.version || 0) + 1, generated_at: now, confirmed_at: null }); const session = candidate.sessions?.find((item) => String(item.session_id) === sessionId);
+      if (!session) return json(response, 404, { error: "session_not_found", message: "未找到该日历任务" });
+      await appendJsonl(workspace, userId, "behavior.jsonl", { timestamp: now, type: "calendar_drag", payload: { session_id: sessionId, from: session.start, target_date: targetDate } });
+      const sourceDate = String(session.start).slice(0, 10); const dayDelta = Math.round((Date.parse(`${targetDate}T00:00:00Z`) - Date.parse(`${sourceDate}T00:00:00Z`)) / 86400000); const shiftDate = (value) => { const dateKey = String(value).slice(0, 10); const shifted = new Date(`${dateKey}T00:00:00Z`); shifted.setUTCDate(shifted.getUTCDate() + dayDelta); return `${shifted.toISOString().slice(0, 10)}${String(value).slice(10)}`; };
+      session.start = shiftDate(session.start); session.end = shiftDate(session.end); session.reason = `用户将任务拖动到 ${targetDate}`; candidate.rationale = "已根据你的日历拖动生成候选计划；已生效计划保持不变。"; candidate.generated_at = now; planDoc.candidate = candidate;
+      await atomicJson(workspace, "plan.json", planDoc); const validationScript = path.join(skillRoot, "scripts", "validate_plan.py"); const { stdout } = await execFileAsync("python3", [validationScript, workspace], { maxBuffer: 1_000_000 }); const validation = JSON.parse(stdout);
+      if (!validation.valid) { await atomicJson(workspace, "plan.json", previous); return json(response, 409, { error: "invalid_plan", message: validation.errors.join("；") }); }
+      await appendJsonl(workspace, userId, "history.jsonl", { timestamp: now, type: "calendar_session_moved", raw_input: body, interpretation: { session_id: sessionId, target_date: targetDate }, updated_files: ["plan.json"] });
+      return json(response, 200, { message: "已生成待确认的日历调整", requires_confirmation: true, snapshot: await snapshot(workspace, userId) });
+    }
     if (request.method === "POST" && request.url === "/api/behavior") { const body = await readBody(request); if (typeof body.type !== "string" || !body.type.trim()) return json(response, 400, { error: "event_type_required" }); await appendJsonl(workspace, userId, "behavior.jsonl", { timestamp: new Date().toISOString(), type: body.type.trim(), payload: body.payload || {} }); return json(response, 201, { saved: true }); }
     json(response, 404, { error: "not_found" });
   } catch (error) { json(response, 500, { error: "runtime_failed", message: error instanceof Error ? error.message : "Unknown error" }); }

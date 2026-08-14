@@ -54,6 +54,9 @@ User-provided chat text never selects a workspace.
 | `POST` | `/api/auth/register` | Create an account and isolated workspace |
 | `POST` | `/api/auth/login` | Authenticate and start a session |
 | `POST` | `/api/auth/logout` | Clear the current session |
+| `POST` | `/api/focus` | Start, pause, resume or complete a focus session |
+| `POST` | `/api/profile` | Update the signed-in user's self-reported profile |
+| `POST` | `/api/calendar/move` | Create a validated candidate plan from a calendar drag |
 | `GET` | `/api/snapshot` | Current structured user state |
 | `GET` | `/api/conversation` | Recent conversation turns |
 | `POST` | `/api/chat` | Start a Codex job |

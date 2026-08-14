@@ -49,4 +49,11 @@ test("includes first-use onboarding and bound-workspace persistence", async () =
   assert.match(runtime, /HttpOnly; SameSite=Strict/);
   assert.match(runtime, /timingSafeEqual/);
   assert.match(runtime, /workspaceFor\(userId\)/);
+  assert.match(page, /function FocusPage/);
+  assert.match(page, /function ProfilePage/);
+  assert.match(page, /draggable=\{!disabled\}/);
+  assert.match(runtime, /request\.url === "\/api\/focus"/);
+  assert.match(runtime, /request\.url === "\/api\/profile"/);
+  assert.match(runtime, /request\.url === "\/api\/calendar\/move"/);
+  assert.match(runtime, /validate_plan\.py/);
 });

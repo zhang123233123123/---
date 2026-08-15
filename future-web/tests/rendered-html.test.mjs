@@ -28,9 +28,10 @@ test("server-renders the HumanOS entry experience", async () => {
 });
 
 test("includes first-use onboarding and bound-workspace persistence", async () => {
-  const [page, runtime] = await Promise.all([
+  const [page, runtime, css] = await Promise.all([
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
     readFile(new URL("../../runtime/server.mjs", import.meta.url), "utf8"),
+    readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
   ]);
 
   assert.match(page, /function Onboarding/);
@@ -56,4 +57,15 @@ test("includes first-use onboarding and bound-workspace persistence", async () =
   assert.match(runtime, /request\.url === "\/api\/profile"/);
   assert.match(runtime, /request\.url === "\/api\/calendar\/move"/);
   assert.match(runtime, /validate_plan\.py/);
+  assert.match(runtime, /request\.url === "\/api\/tasks\/reconcile"/);
+  assert.match(runtime, /request\.url === "\/api\/plans\/confirm"/);
+  assert.match(runtime, /request\.url === "\/api\/week\/rollover"/);
+  assert.match(runtime, /request\.url === "\/api\/state-checkin\/dismiss"/);
+  assert.match(page, /Add plan to calendar/);
+  assert.match(page, /Good morning\. Has anything changed today\?/);
+  assert.match(page, /Reason|What happened\?/);
+  assert.match(page, /progress: pauseNote\.trim\(\)/);
+  assert.match(page, /next_step: pauseNote\.trim\(\)/);
+  assert.match(css, /prefers-reduced-motion/);
+  assert.match(page, /candidate\s*\?\s*\(candidate\.sessions/);
 });

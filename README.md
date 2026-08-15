@@ -23,6 +23,7 @@ build output are intentionally excluded from Git.
 - Node.js 22.13 or newer
 - Python 3
 - Codex CLI, authenticated with `codex login`
+- A DeepSeek API key for concrete session-time generation
 
 ## Local development
 
@@ -37,7 +38,7 @@ npm run dev
 In another terminal, start the Codex runtime from the repository root:
 
 ```bash
-HUMANOS_ROOT="$PWD" HUMANOS_SESSION_SECRET="replace-with-a-long-random-secret" PORT=8787 node runtime/server.mjs
+HUMANOS_ROOT="$PWD" HUMANOS_SESSION_SECRET="replace-with-a-long-random-secret" DEEPSEEK_API_KEY="your-key" PORT=8787 node runtime/server.mjs
 ```
 
 The runtime creates persistent data under `data/users/<user-id>/`. Registration
@@ -62,6 +63,12 @@ User-provided chat text never selects a workspace.
 | `POST` | `/api/chat` | Start a Codex job |
 | `GET` | `/api/jobs?id=...` | Poll a Codex job |
 | `POST` | `/api/state-checkin` | Persist self-reported state |
+| `POST` | `/api/state-checkin/dismiss` | Record the daily check-in choice |
+| `POST` | `/api/tasks/reconcile` | Apply a stable-ID Weekly Setup task diff |
+| `POST` | `/api/plans/generate` | Ask DeepSeek for a validated proposed revision |
+| `POST` | `/api/plans/confirm` | Confirm the complete proposed revision |
+| `POST` | `/api/plans/cancel` | Discard a proposed revision |
+| `POST` | `/api/week/rollover` | Archive the old week and initialize the next |
 | `POST` | `/api/behavior` | Record a user behavior event |
 
 ## Production mapping
@@ -75,6 +82,8 @@ Codex credentials.
 ## Verification
 
 ```bash
+node --test runtime/planning-core.test.mjs
+python3 -m unittest discover -s skills/humanos-personal-agent/tests -p 'test_*.py' -v
 cd future-web
 npm run lint
 npm test

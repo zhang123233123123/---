@@ -1,4 +1,4 @@
 interface:
   display_name: "HumanOS Personal Agent"
-  short_description: "Manage personal plans from conversation."
-  default_prompt: "Use HumanOS to update the current user workspace."
+  short_description: "Interpret task changes and coordinate validated plans."
+  default_prompt: "Interpret this HumanOS request, preserve stable task IDs, and return structured actions. Request scheduling when needed; do not generate or confirm session times yourself."

@@ -4,20 +4,22 @@ import { FormEvent, useEffect, useMemo, useState } from "react";
 
 type Message = { from: "os" | "you"; body: string };
 type Task = Record<string, unknown> & { id?: string; task_id?: string; title?: string; status?: string };
-type Session = Record<string, unknown> & { session_id?: string; task_id?: string; title?: string; start?: string; end?: string; status?: string };
-type Plan = Record<string, unknown> & { sessions?: Session[]; rationale?: string; status?: string };
+type Session = Record<string, unknown> & { session_id?: string; task_id?: string; title?: string; start?: string; end?: string; start_at?: string; end_at?: string; status?: string };
+type Plan = Record<string, unknown> & { sessions?: Session[]; rationale?: string; status?: string; plan_status?: string; plan_revision?: number };
 type Snapshot = {
   identity?: Record<string, unknown>;
   profile?: Record<string, unknown>;
   state?: Record<string, unknown>;
+  weekly_context?: { current?: Record<string, unknown>; history?: Record<string, unknown>[] };
   tasks?: { tasks?: Task[] };
-  plan?: { candidate?: Plan | null; active?: Plan | null; history?: Plan[] };
+  plan?: { candidate?: Plan | null; active?: Plan | null; history?: Plan[]; active_plan_revision?: number | null };
   execution?: { current?: Record<string, unknown> | null; sessions?: Record<string, unknown>[]; interruptions?: Record<string, unknown>[] };
 };
 type MobilePanel = "chat" | "calendar" | "tasks";
 type WorkspaceView = "workspace" | "focus" | "profile";
 type OnboardingData = { display_name: string; timezone: string; primary_goal: string; work_style: string; planning_preference: string };
 type AuthUser = { user_id: string; email: string };
+type WeeklyTaskDraft = { task_id?: string; title: string; deadline: string; deadline_time: string; total_work_minutes: string; priority: string; expected_difficulty: string };
 
 const initialMessage = "早上好。我已经准备好和你一起安排今天。你想先处理哪件事？";
 
@@ -33,8 +35,10 @@ export default function Home() {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [mobilePanel, setMobilePanel] = useState<MobilePanel>("chat");
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>("workspace");
+  const [weeklySetupOpen, setWeeklySetupOpen] = useState(false);
+  const [weeklyTasks, setWeeklyTasks] = useState<WeeklyTaskDraft[]>([]);
   const [checkinOpen, setCheckinOpen] = useState(false);
-  const [checkin, setCheckin] = useState({ energy: "", fatigue: "", stress: "", focus_difficulty: "", available_minutes: "", free_text: "" });
+  const [checkin, setCheckin] = useState({ focus: "", energy: "", stress: "", emotion: "", daily_note: "" });
   const [onboarding, setOnboarding] = useState<OnboardingData>({ display_name: "", timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai", primary_goal: "", work_style: "", planning_preference: "balanced" });
 
   async function loadSnapshot() {
@@ -65,10 +69,20 @@ export default function Home() {
     return () => window.clearTimeout(timer);
   }, []);
 
-  const tasks = snapshot?.tasks?.tasks || [];
+  useEffect(() => {
+    if (snapshot?.identity?.onboarding_status !== "active") return;
+    const today = localDateKey(new Date());
+    if (snapshot?.state?.last_daily_checkin_date !== today) setCheckinOpen(true);
+  }, [snapshot?.identity?.onboarding_status, snapshot?.state?.last_daily_checkin_date]);
+
+  const allTasks = snapshot?.tasks?.tasks || [];
+  const displayedWeekId = String(snapshot?.weekly_context?.current?.week_id || localWeekId());
+  const tasks = allTasks.filter((task) => !task.removed_from_week && String(task.week_id || displayedWeekId) === displayedWeekId && !["completed", "Completed", "archived", "Archived"].includes(String(task.status)));
   const candidate = snapshot?.plan?.candidate || null;
   const active = snapshot?.plan?.active || null;
   const selectedTask = tasks.find((task) => taskKey(task) === selectedTaskId) || tasks[0] || null;
+  const needsWeekRollover = Boolean(snapshot?.weekly_context?.current?.week_id && snapshot.weekly_context.current.week_id !== localWeekId());
+  const unfinishedTasks = tasks;
 
   async function submitMessage(raw: string) {
     const message = raw.trim();
@@ -78,10 +92,11 @@ export default function Home() {
     setSending(true);
     setError("");
     try {
+      const requestId = crypto.randomUUID();
       const response = await fetch("/api/chat", {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ message }),
+        headers: { "content-type": "application/json", "idempotency-key": requestId },
+        body: JSON.stringify({ message, request_id: requestId }),
       });
       const accepted = await response.json();
       if (!response.ok) throw new Error(accepted.message || "Codex 暂时没有回应");
@@ -117,11 +132,22 @@ export default function Home() {
   async function submitCheckin(event: FormEvent) {
     event.preventDefault(); setSending(true); setError("");
     try {
-      const response = await fetch("/api/state-checkin", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(checkin) });
+      const response = await fetch("/api/state-checkin", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...checkin, local_date: localDateKey(new Date()) }) });
       const body = await response.json(); if (!response.ok) throw new Error(body.message || "状态保存失败");
       setSnapshot(body.snapshot); setCheckinOpen(false);
-      setMessages((items) => [...items, { from: "os", body: "已保存你当前的状态。接下来六小时内的安排会参考这次精力与负荷信息。" }]);
+      const planResponse = await fetch("/api/plans/generate", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      if (planResponse.ok) setSnapshot((await planResponse.json()).snapshot);
     } catch (reason) { setError(reason instanceof Error ? reason.message : "状态保存失败"); }
+    finally { setSending(false); }
+  }
+
+  async function dismissCheckin(action: "keep_plan" | "not_now") {
+    setSending(true); setError("");
+    try {
+      const response = await fetch("/api/state-checkin/dismiss", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action, local_date: localDateKey(new Date()) }) });
+      const body = await response.json(); if (!response.ok) throw new Error(body.message || "无法关闭签到");
+      setSnapshot(body.snapshot); setCheckinOpen(false);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "无法关闭签到"); }
     finally { setSending(false); }
   }
 
@@ -153,7 +179,7 @@ export default function Home() {
 
   async function focusAction(action: string, payload: Record<string, unknown> = {}) {
     setSending(true); setError("");
-    try { const response = await fetch("/api/focus", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action, ...payload }) }); const body = await response.json(); if (!response.ok) throw new Error(body.message || "无法更新专注状态"); setSnapshot(body.snapshot); }
+    try { const response = await fetch("/api/focus", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action, ...payload }) }); const body = await response.json(); if (!response.ok) throw new Error(body.message || "无法更新专注状态"); setSnapshot(body.snapshot); if (body.plan_update_required) { const generated = await fetch("/api/plans/generate", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }); if (generated.ok) setSnapshot((await generated.json()).snapshot); } }
     catch (reason) { setError(reason instanceof Error ? reason.message : "无法更新专注状态"); }
     finally { setSending(false); }
   }
@@ -169,6 +195,52 @@ export default function Home() {
     setSending(true); setError("");
     try { const response = await fetch("/api/calendar/move", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ session_id: sessionId, target_date: targetDate }) }); const body = await response.json(); if (!response.ok) throw new Error(body.message || "无法移动日历任务"); setSnapshot(body.snapshot); }
     catch (reason) { setError(reason instanceof Error ? reason.message : "无法移动日历任务"); }
+    finally { setSending(false); }
+  }
+
+  async function planAction(action: "confirm" | "cancel") {
+    if (!candidate) return;
+    setSending(true); setError("");
+    try {
+      const response = await fetch(`/api/plans/${action}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ plan_revision: candidate.plan_revision }) });
+      const body = await response.json(); if (!response.ok) throw new Error(body.message || "无法更新计划");
+      setSnapshot(body.snapshot);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "无法更新计划"); }
+    finally { setSending(false); }
+  }
+
+  async function startNewWeek(useLastWeek: boolean) {
+    setSending(true); setError("");
+    try {
+      const response = await fetch("/api/week/rollover", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ week_id: localWeekId(), use_last_week: useLastWeek, carry_task_ids: useLastWeek ? unfinishedTasks.map(taskKey) : [] }) });
+      const body = await response.json(); if (!response.ok) throw new Error(body.message || "无法开始新一周");
+      setSnapshot(body.snapshot); setInput("Help me confirm this week’s available time, unfinished tasks, fixed events, and weekly goal: "); setMobilePanel("chat");
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "无法开始新一周"); }
+    finally { setSending(false); }
+  }
+
+  function openWeeklySetup() {
+    setWeeklyTasks(tasks.filter((task) => !task.removed_from_week && !["completed", "Completed", "archived", "Archived"].includes(String(task.status))).map(taskDraft));
+    setWeeklySetupOpen(true);
+  }
+
+  async function saveWeeklySetup() {
+    setSending(true); setError("");
+    try {
+      const response = await fetch("/api/tasks/reconcile", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ week_id: localWeekId(), tasks: weeklyTasks.filter((task) => task.title.trim()).map((task) => ({
+        ...(task.task_id ? { task_id: task.task_id, id: task.task_id } : {}),
+        title: task.title.trim(), deadline: task.deadline || null, deadline_time: task.deadline_time || null,
+        total_work_minutes: Number(task.total_work_minutes || 0), priority: task.priority, expected_difficulty: task.expected_difficulty,
+      })) }) });
+      const body = await response.json(); if (!response.ok) throw new Error(body.message || "无法保存本周任务");
+      setSnapshot(body.snapshot); setWeeklySetupOpen(false);
+      if (body.diff?.affected_task_ids?.length) {
+        const generated = await fetch("/api/plans/generate", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+        const generatedBody = await generated.json();
+        if (generated.ok) setSnapshot(generatedBody.snapshot);
+        else setError(generatedBody.message || "任务已保存，但计划暂时无法更新");
+      }
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "无法保存本周任务"); }
     finally { setSending(false); }
   }
 
@@ -197,23 +269,26 @@ export default function Home() {
 
       {error && <div className="workspace-error">{error}<button onClick={() => void loadSnapshot()}>重试</button></div>}
 
+      {needsWeekRollover && <section className="week-rollover"><small>WEEKLY RESET</small><h2>New week. You have {unfinishedTasks.length} unfinished tasks.</h2><p>Would you like to use last week as a starting point?</p><div><button disabled={sending} onClick={() => void startNewWeek(true)}>Use last week as a starting point</button><button disabled={sending} onClick={() => void startNewWeek(false)}>Start fresh</button></div><span>You’ll still review available time, unfinished tasks, fixed events, and this week’s goal.</span></section>}
+
       <div className="workbench-grid">
         <section className={`chat-column mobile-${mobilePanel}`}>
-          <PanelTitle eyebrow="CONVERSATION" title="与 Codex 对话" trailing={sending ? "处理中" : "已连接"} />
-          <StateCheckin state={snapshot?.state || {}} open={checkinOpen} values={checkin} disabled={sending} onOpen={() => setCheckinOpen((value) => !value)} onChange={(name, value) => setCheckin((current) => ({ ...current, [name]: value }))} onSubmit={submitCheckin} />
+          <PanelTitle eyebrow="AGENT" title="Ask HumanOS" trailing={sending ? "处理中" : "已连接"} />
+          <StateCheckin state={snapshot?.state || {}} open={checkinOpen} values={checkin} disabled={sending} onOpen={() => setCheckinOpen((value) => !value)} onChange={(name, value) => setCheckin((current) => ({ ...current, [name]: value }))} onSubmit={submitCheckin} onDismiss={(action) => void dismissCheckin(action)} />
           <div className="message-list">
             {messages.map((message, index) => <div className={`wb-message ${message.from}`} key={index}><span>{message.from === "os" ? "OS" : "YOU"}</span><p>{message.body}</p></div>)}
             {sending && <div className="wb-message os waiting"><span>OS</span><p><i/><i/><i/> 正在读取并更新你的空间</p></div>}
           </div>
           <form className="wb-command" onSubmit={transmit}>
-            <textarea aria-label="发送给 HumanOS" disabled={sending} value={input} onChange={(event) => setInput(event.target.value)} placeholder={sending ? "Codex 正在处理…" : "告诉 Codex 你想增加、调整或完成什么…"} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void submitMessage(input); } }} />
+            <textarea aria-label="发送给 HumanOS" disabled={sending} value={input} onChange={(event) => setInput(event.target.value)} placeholder={sending ? "HumanOS 正在处理…" : "Add a task, change a time, report a blocker, or ask why…"} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void submitMessage(input); } }} />
             <button disabled={sending || !input.trim()}>{sending ? "···" : "发送 ↗"}</button>
           </form>
         </section>
 
         <section className={`calendar-column mobile-${mobilePanel}`}>
           <PanelTitle eyebrow="WEEK MAP" title="本周日历" trailing={candidate ? "候选待确认" : active ? "计划已生效" : "尚未排期"} />
-          {candidate && <CandidateBar plan={candidate} disabled={sending} onConfirm={() => { void recordBehavior("plan_confirm_requested", { version: candidate.version }); void submitMessage("确认当前候选计划并使其生效"); }} onRevise={() => { void recordBehavior("plan_revision_requested", { version: candidate.version }); setInput("我想修改当前候选计划："); setMobilePanel("chat"); }} onCancel={() => { void recordBehavior("plan_cancel_requested", { version: candidate.version }); void submitMessage("取消当前候选计划，不要修改已生效计划"); }} />}
+          {!candidate && active?.plan_status === "needs_update" && <div className="plan-needs-update">Your task information changed. The current plan needs an update.</div>}
+          {candidate && <CandidateBar plan={candidate} disabled={sending} onConfirm={() => { void recordBehavior("plan_confirm_requested", { plan_revision: candidate.plan_revision }); void planAction("confirm"); }} onRevise={() => { void recordBehavior("plan_revision_requested", { plan_revision: candidate.plan_revision }); setInput("I want to adjust this draft plan: "); setMobilePanel("chat"); }} onCancel={() => { void recordBehavior("plan_cancel_requested", { plan_revision: candidate.plan_revision }); void planAction("cancel"); }} />}
           <Calendar active={active} candidate={candidate} tasks={tasks} loading={loading} disabled={sending} onMove={(sessionId, targetDate) => void moveCalendarSession(sessionId, targetDate)} onSelectTask={(id) => { setSelectedTaskId(id); setMobilePanel("tasks"); }} />
           <div className="calendar-legend"><span><i className="active-dot"/>已生效</span><span><i className="candidate-dot"/>候选计划</span></div>
           {(candidate || active) && <div className="planning-basis"><b>本次安排依据</b><span>{String((candidate || active)?.rationale || "任务、截止时间、现有日历与最新有效状态")}</span></div>}
@@ -221,6 +296,7 @@ export default function Home() {
 
         <aside className={`task-column mobile-${mobilePanel}`}>
           <PanelTitle eyebrow="TASK DETAIL" title="任务详情" trailing={`${tasks.length} 项`} />
+          <button className="weekly-setup-open" disabled={sending} onClick={openWeeklySetup}>Edit this week’s tasks</button>
           <div className="task-list">
             {tasks.map((task) => <button className={taskKey(task) === taskKey(selectedTask || {}) ? "selected" : ""} key={taskKey(task)} onClick={() => setSelectedTaskId(taskKey(task))}><span>{String(task.status || "queued")}</span><b>{String(task.title || "未命名任务")}</b><small>{formatDeadline(task.deadline)}</small></button>)}
             {!loading && tasks.length === 0 && <Empty title="还没有真实任务" detail="在左侧告诉 Codex 你需要完成什么。" />}
@@ -228,6 +304,7 @@ export default function Home() {
           {selectedTask && <TaskDetail task={selectedTask} disabled={sending} onAction={(text) => void submitMessage(text)} />}
         </aside>
       </div></>}
+      {weeklySetupOpen && <WeeklySetup tasks={weeklyTasks} disabled={sending} onChange={setWeeklyTasks} onCancel={() => setWeeklySetupOpen(false)} onSave={() => void saveWeeklySetup()} />}
     </div>
   </main>;
 }
@@ -236,10 +313,11 @@ function Boot({ onEnter }: { onEnter: () => void }) { return <main className="bo
 
 function FocusPage({ tasks, current, sessions, disabled, onAction }: { tasks: Task[]; current: Record<string, unknown> | null; sessions: Record<string, unknown>[]; disabled: boolean; onAction: (action: string, payload?: Record<string, unknown>) => void }) {
   const [taskId, setTaskId] = useState(""); const [minutes, setMinutes] = useState("25"); const [now, setNow] = useState(() => Date.now());
+  const [pauseOpen, setPauseOpen] = useState(false); const [pauseReason, setPauseReason] = useState("Tired"); const [pauseNote, setPauseNote] = useState(""); const [pauseSuggestion, setPauseSuggestion] = useState("Rest");
   useEffect(() => { if (current?.status !== "running") return; const timer = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(timer); }, [current?.status]);
   const elapsed = Number(current?.elapsed_seconds || 0) + (current?.status === "running" ? Math.max(0, Math.floor((now - new Date(String(current.resumed_at || current.started_at)).getTime()) / 1000)) : 0);
   const planned = Number(current?.planned_minutes || minutes || 25) * 60; const remaining = Math.max(0, planned - elapsed); const progress = Math.min(100, planned ? elapsed / planned * 100 : 0);
-  return <section className="focus-page"><div className="focus-main"><header><small>DEEP WORK SESSION</small><h1>{current ? String(current.title || "当前任务") : "准备进入专注"}</h1><p>{current ? String(current.re_entry_cue || "一次只做一件事。") : "选择一项真实任务，为它留出一段不被切断的时间。"}</p></header><div className="focus-clock" style={{ "--focus-progress": `${progress * 3.6}deg` } as React.CSSProperties}><div><strong>{formatDuration(remaining)}</strong><span>{current?.status === "paused" ? "PAUSED" : current ? "FOCUSING" : "READY"}</span></div></div>{!current ? <div className="focus-setup"><label><span>选择任务</span><select value={taskId} onChange={(event) => setTaskId(event.target.value)}><option value="">请选择…</option>{tasks.filter((task) => task.status !== "completed").map((task) => <option key={taskKey(task)} value={taskKey(task)}>{String(task.title || "未命名任务")}</option>)}</select></label><label><span>专注时长</span><select value={minutes} onChange={(event) => setMinutes(event.target.value)}><option value="15">15 分钟</option><option value="25">25 分钟</option><option value="45">45 分钟</option><option value="60">60 分钟</option></select></label><button disabled={disabled || !taskId} onClick={() => onAction("start", { task_id: taskId, planned_minutes: Number(minutes) })}>开始专注 →</button></div> : <div className="focus-controls">{current.status === "running" ? <button disabled={disabled} onClick={() => onAction("pause")}>暂停</button> : <button disabled={disabled} onClick={() => onAction("resume")}>继续</button>}<button className="complete" disabled={disabled} onClick={() => onAction("complete")}>结束本次</button><button className="complete-task" disabled={disabled} onClick={() => onAction("complete", { complete_task: true })}>完成任务</button></div>}</div><aside className="focus-history"><header><small>SESSION LOG</small><b>最近专注</b></header>{sessions.slice(-6).reverse().map((session) => <div className="focus-log" key={String(session.session_id)}><span>{String(session.title || "专注会话")}</span><b>{formatDuration(Number(session.elapsed_seconds || 0))}</b><small>{formatDeadline(session.completed_at)}</small></div>)}{sessions.length === 0 && <Empty title="还没有专注记录" detail="开始第一次专注后，记录会出现在这里。"/>}</aside></section>;
+  return <section className="focus-page"><div className="focus-main"><header><small>DEEP WORK SESSION</small><h1>{current ? String(current.title || "当前任务") : "准备进入专注"}</h1><p>{current ? String(current.re_entry_cue || "一次只做一件事。") : "选择一项真实任务，为它留出一段不被切断的时间。"}</p></header><div className="focus-clock" style={{ "--focus-progress": `${progress * 3.6}deg` } as React.CSSProperties}><div><strong>{formatDuration(remaining)}</strong><span>{current?.status === "paused" ? "PAUSED" : current ? "FOCUSING" : "READY"}</span></div></div>{!current ? <div className="focus-setup"><label><span>选择任务</span><select value={taskId} onChange={(event) => setTaskId(event.target.value)}><option value="">请选择…</option>{tasks.filter((task) => !["completed", "Completed"].includes(String(task.status))).map((task) => <option key={taskKey(task)} value={taskKey(task)}>{String(task.title || "未命名任务")}</option>)}</select></label><label><span>专注时长</span><select value={minutes} onChange={(event) => setMinutes(event.target.value)}><option value="15">15 分钟</option><option value="25">25 分钟</option><option value="45">45 分钟</option><option value="60">60 分钟</option></select></label><button disabled={disabled || !taskId} onClick={() => onAction("start", { task_id: taskId, planned_minutes: Number(minutes) })}>开始专注 →</button></div> : <div className="focus-controls">{current.status === "running" ? <button disabled={disabled} onClick={() => setPauseOpen(true)}>暂停</button> : <button disabled={disabled} onClick={() => onAction("resume")}>继续</button>}<button className="complete" disabled={disabled} onClick={() => onAction("complete")}>结束本次</button><button className="complete-task" disabled={disabled} onClick={() => onAction("complete", { complete_task: true })}>完成任务</button></div>}{pauseOpen && <div className="pause-popover"><header><b>How are things going?</b><button onClick={() => setPauseOpen(false)}>×</button></header><label><span>What happened?</span><select value={pauseReason} onChange={(event) => setPauseReason(event.target.value)}>{["Tired", "Stuck", "Waiting for material or reply", "Interrupted", "Took longer than expected", "Priority changed", "Other"].map((reason) => <option key={reason}>{reason}</option>)}</select></label><label><span>Where did you stop, and what should you do first when you return?</span><textarea value={pauseNote} onChange={(event) => setPauseNote(event.target.value)} placeholder="Stopped at… / Return with…" /></label><label><span>Choose the next adjustment</span><select value={pauseSuggestion} onChange={(event) => setPauseSuggestion(event.target.value)}><option>Rest</option><option>Reduce current task</option><option>Switch to a lighter task</option></select></label><button disabled={disabled || !pauseNote.trim()} onClick={() => { onAction("pause", { reason: pauseReason, progress: pauseNote.trim(), next_step: pauseNote.trim(), recommendation: pauseSuggestion, recommendation_feedback: "accepted" }); setPauseOpen(false); setPauseNote(""); }}>Accept suggestion and pause</button></div>}</div><aside className="focus-history"><header><small>SESSION LOG</small><b>最近专注</b></header>{sessions.slice(-6).reverse().map((session) => <div className="focus-log" key={String(session.session_id)}><span>{String(session.title || "专注会话")}</span><b>{formatDuration(Number(session.elapsed_seconds || 0))}</b><small>{formatDeadline(session.completed_at)}</small></div>)}{sessions.length === 0 && <Empty title="还没有专注记录" detail="开始第一次专注后，记录会出现在这里。"/>}</aside></section>;
 }
 
 function ProfilePage({ email, identity, profile, disabled, error, onSave }: { email: string; identity: Record<string, unknown>; profile: Record<string, unknown>; disabled: boolean; error: string; onSave: (payload: Record<string, unknown>) => Promise<void> }) {
@@ -263,30 +341,35 @@ function Onboarding({ values, disabled, error, onChange, onSubmit }: { values: O
 
 function PanelTitle({ eyebrow, title, trailing }: { eyebrow: string; title: string; trailing: string }) { return <header className="wb-panel-title"><div><small>{eyebrow}</small><h2>{title}</h2></div><span>{trailing}</span></header> }
 
-function StateCheckin({ state, open, values, disabled, onOpen, onChange, onSubmit }: { state: Record<string, unknown>; open: boolean; values: Record<string, string>; disabled: boolean; onOpen: () => void; onChange: (name: string, value: string) => void; onSubmit: (event: FormEvent) => void }) {
+function StateCheckin({ state, open, values, disabled, onOpen, onChange, onSubmit, onDismiss }: { state: Record<string, unknown>; open: boolean; values: Record<string, string>; disabled: boolean; onOpen: () => void; onChange: (name: string, value: string) => void; onSubmit: (event: FormEvent) => void; onDismiss: (action: "keep_plan" | "not_now") => void }) {
   const reported = typeof state.reported_at === "string" ? new Date(state.reported_at) : null;
   const [renderedAt] = useState(Date.now);
   const fresh = state.source === "user_self_report" && reported && renderedAt - reported.getTime() <= 6 * 60 * 60 * 1000;
-  return <div className={`state-checkin ${fresh ? "fresh" : "stale"}`}><button className="checkin-summary" onClick={onOpen}><span>{fresh ? `当前精力 ${state.energy ?? "—"}` : "当前状态尚未上报"}</span><b>{open ? "收起" : fresh ? "更新状态" : "立即签到"}</b></button>{open && <form onSubmit={onSubmit}><div className="checkin-grid"><CheckinField label="精力 0–100" name="energy" value={values.energy} onChange={onChange}/><CheckinField label="疲劳 0–10" name="fatigue" value={values.fatigue} onChange={onChange}/><CheckinField label="压力 0–10" name="stress" value={values.stress} onChange={onChange}/><CheckinField label="专注困难 0–10" name="focus_difficulty" value={values.focus_difficulty} onChange={onChange}/><CheckinField label="可用分钟" name="available_minutes" value={values.available_minutes} onChange={onChange}/></div><textarea value={values.free_text} onChange={(event) => onChange("free_text", event.target.value)} placeholder="环境、身体感受或其他背景…"/><button disabled={disabled || !values.energy}>保存当前状态</button></form>}</div>
+  return <div className={`state-checkin ${fresh ? "fresh" : "stale"}`}><button className="checkin-summary" onClick={onOpen}><span>{fresh ? `Focus ${state.focus ?? "—"}/7 · Energy ${state.energy ?? "—"}/7` : "Good morning. Has anything changed today?"}</span><b>{open ? "Close" : fresh ? "Update" : "Check in"}</b></button>{open && <form onSubmit={onSubmit}><div className="checkin-grid"><CheckinField label="Focus 1–7" name="focus" value={values.focus} onChange={onChange}/><CheckinField label="Energy 1–7" name="energy" value={values.energy} onChange={onChange}/><CheckinField label="Stress 1–7" name="stress" value={values.stress} onChange={onChange}/><label><span>Mood</span><input value={values.emotion} onChange={(event) => onChange("emotion", event.target.value)}/></label></div><textarea value={values.daily_note} onChange={(event) => onChange("daily_note", event.target.value)} placeholder="Add, move, cancel, or block a task…"/><div className="checkin-actions"><button type="button" disabled={disabled} onClick={() => onDismiss("keep_plan")}>Keep today’s plan</button><button disabled={disabled || !values.focus || !values.energy || !values.stress}>Review changes</button><button type="button" disabled={disabled} onClick={() => onDismiss("not_now")}>Not now</button></div></form>}</div>
 }
 
-function CheckinField({ label, name, value, onChange }: { label: string; name: string; value: string; onChange: (name: string, value: string) => void }) { return <label><span>{label}</span><input type="number" min="0" value={value} onChange={(event) => onChange(name, event.target.value)}/></label> }
+function CheckinField({ label, name, value, onChange }: { label: string; name: string; value: string; onChange: (name: string, value: string) => void }) { return <label><span>{label}</span><input type="number" min="1" max="7" value={value} onChange={(event) => onChange(name, event.target.value)}/></label> }
 
-function CandidateBar({ plan, disabled, onConfirm, onRevise, onCancel }: { plan: Plan; disabled: boolean; onConfirm: () => void; onRevise: () => void; onCancel: () => void }) { return <div className="candidate-bar"><div><b>候选计划尚未生效</b><p>{String(plan.rationale || "请确认后再写入正式日历。")}</p></div><div><button disabled={disabled} onClick={onConfirm}>确认计划</button><button disabled={disabled} onClick={onRevise}>要求修改</button><button disabled={disabled} onClick={onCancel}>取消</button></div></div> }
+function CandidateBar({ plan, disabled, onConfirm, onRevise, onCancel }: { plan: Plan; disabled: boolean; onConfirm: () => void; onRevise: () => void; onCancel: () => void }) { const suggestions = Array.isArray(plan.parallel_suggestions) ? plan.parallel_suggestions.length : 0; const conflicts = Array.isArray(plan.violations) ? plan.violations.length : 0; return <div className="candidate-bar"><div><b>{plan.sessions?.length || 0} sessions · {conflicts} conflicts · {suggestions} suggestions</b><p>{String(plan.rationale || "Review the draft directly on the calendar.")}</p></div><div><button disabled={disabled || conflicts > 0} onClick={onConfirm}>Add plan to calendar</button><button disabled={disabled} onClick={onRevise}>Ask HumanOS</button><button disabled={disabled} onClick={onCancel}>Keep current plan</button></div></div> }
+
+function WeeklySetup({ tasks, disabled, onChange, onCancel, onSave }: { tasks: WeeklyTaskDraft[]; disabled: boolean; onChange: (tasks: WeeklyTaskDraft[]) => void; onCancel: () => void; onSave: () => void }) {
+  function patch(index: number, name: keyof WeeklyTaskDraft, value: string) { onChange(tasks.map((task, taskIndex) => taskIndex === index ? { ...task, [name]: value } : task)); }
+  return <div className="weekly-setup-backdrop"><section className="weekly-setup"><header><div><small>WEEKLY SETUP</small><h2>Review this week’s tasks</h2><p>Editing a row keeps its task ID, progress, history, and memory.</p></div><button onClick={onCancel}>×</button></header><div className="weekly-task-table"><div className="weekly-task-head"><span>Task</span><span>Deadline</span><span>Deadline time (optional)</span><span>Total work</span><span>Priority</span><span>Expected difficulty</span><span /></div>{tasks.map((task, index) => <div className="weekly-task-row" data-task-id={task.task_id || "new"} key={task.task_id || `new-${index}`}><input aria-label="Task" value={task.title} onChange={(event) => patch(index, "title", event.target.value)}/><input aria-label="Deadline" type="date" value={task.deadline} onChange={(event) => patch(index, "deadline", event.target.value)}/><input aria-label="Deadline time (optional)" type="time" value={task.deadline_time} onChange={(event) => patch(index, "deadline_time", event.target.value)}/><input aria-label="Total work" type="number" min="15" step="15" value={task.total_work_minutes} onChange={(event) => patch(index, "total_work_minutes", event.target.value)}/><select aria-label="Priority" value={task.priority} onChange={(event) => patch(index, "priority", event.target.value)}><option>High priority</option><option>Medium priority</option><option>Low priority</option></select><select aria-label="Expected difficulty" value={task.expected_difficulty} onChange={(event) => patch(index, "expected_difficulty", event.target.value)}><option>Light effort</option><option>Moderate effort</option><option>Demanding effort</option></select><button aria-label="Remove task" onClick={() => onChange(tasks.filter((_, taskIndex) => taskIndex !== index))}>Remove</button></div>)}</div><p className="deadline-help">Only fill a deadline time when there is a specific submission time. HumanOS chooses the task’s start time.</p><button className="add-weekly-task" onClick={() => onChange([...tasks, { title: "", deadline: "", deadline_time: "", total_work_minutes: "60", priority: "Medium priority", expected_difficulty: "Moderate effort" }])}>+ Add task</button><footer><button disabled={disabled} onClick={onCancel}>Cancel</button><button disabled={disabled || tasks.some((task) => !task.title.trim())} onClick={onSave}>Save tasks and review plan</button></footer></section></div>;
+}
 
 function Calendar({ active, candidate, tasks, loading, disabled, onMove, onSelectTask }: { active: Plan | null; candidate: Plan | null; tasks: Task[]; loading: boolean; disabled: boolean; onMove: (sessionId: string, targetDate: string) => void; onSelectTask: (id: string) => void }) {
   const [dragging, setDragging] = useState<string | null>(null); const [dropTarget, setDropTarget] = useState<string | null>(null);
-  const sessions = useMemo(() => [
-    ...((active?.sessions || []).map((session) => ({ ...session, layer: "active" }))),
-    ...((candidate?.sessions || []).map((session) => ({ ...session, layer: "candidate" }))),
-  ], [active, candidate]);
+  const sessions = useMemo(() => candidate
+    ? (candidate.sessions || []).map((session) => ({ ...session, layer: "candidate" }))
+    : (active?.sessions || []).map((session) => ({ ...session, layer: "active" })), [active, candidate]);
   const week = useMemo(() => weekDays(), []);
   if (loading) return <div className="calendar-loading">正在读取真实计划…</div>;
   return <div className="real-calendar">
+    <aside className="calendar-time-scale" aria-label="Calendar time scale"><span className="scale-spacer" />{Array.from({ length: 19 }, (_, index) => <time key={index}>{String(index + 6).padStart(2, "0")}:00</time>)}</aside>
     {week.map((date) => {
       const dateKey = localDateKey(date);
-      const daySessions = sessions.filter((session) => typeof session.start === "string" && session.start.slice(0, 10) === dateKey);
-      return <div className={`calendar-day ${dropTarget === dateKey ? "drop-target" : ""}`} key={dateKey} onDragOver={(event) => { if (!disabled) { event.preventDefault(); setDropTarget(dateKey); } }} onDragLeave={() => setDropTarget(null)} onDrop={(event) => { event.preventDefault(); const sessionId = event.dataTransfer.getData("text/humanos-session") || dragging; setDropTarget(null); setDragging(null); if (sessionId) onMove(sessionId, dateKey); }}><header><span>{date.toLocaleDateString("zh-CN", { weekday: "short" })}</span><b>{date.getDate()}</b></header><div className="day-events">{daySessions.map((session) => <button draggable={!disabled} className={`calendar-event ${session.layer} ${dragging === session.session_id ? "dragging" : ""}`} key={String(session.session_id || `${session.title}-${session.start}`)} onDragStart={(event) => { const id = String(session.session_id || ""); setDragging(id); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/humanos-session", id); }} onDragEnd={() => { setDragging(null); setDropTarget(null); }} onClick={() => { const id = String(session.task_id || ""); if (id) onSelectTask(id); }}><time>{formatTime(session.start)}–{formatTime(session.end)}</time><strong>{String(session.title || taskTitle(tasks, String(session.task_id || "")) || "计划时段")}</strong><small>{session.layer === "candidate" ? "待确认 · 可拖动" : `${String(session.status || "scheduled")} · 可拖动`}</small></button>)}{daySessions.length === 0 && <span className="free-day">{dropTarget === dateKey ? "放到这一天" : "空闲"}</span>}</div></div>;
+      const daySessions = sessions.filter((session) => typeof (session.start_at || session.start) === "string" && String(session.start_at || session.start).slice(0, 10) === dateKey);
+      return <div className={`calendar-day ${dropTarget === dateKey ? "drop-target" : ""}`} key={dateKey} onDragOver={(event) => { if (!disabled) { event.preventDefault(); setDropTarget(dateKey); } }} onDragLeave={() => setDropTarget(null)} onDrop={(event) => { event.preventDefault(); const sessionId = event.dataTransfer.getData("text/humanos-session") || dragging; setDropTarget(null); setDragging(null); if (sessionId) onMove(sessionId, dateKey); }}><header><span>{date.toLocaleDateString("zh-CN", { weekday: "short" })}</span><b>{date.getDate()}</b></header><div className="day-events">{daySessions.map((session, index) => <button draggable={!disabled} style={{ ...sessionPosition(session, daySessions), "--draft-delay": `${(index % 5) * -0.42}s` } as React.CSSProperties} className={`calendar-event ${session.layer} ${dragging === session.session_id ? "dragging" : ""}`} key={String(session.session_id || `${session.title}-${session.start_at || session.start}`)} onDragStart={(event) => { const id = String(session.session_id || ""); setDragging(id); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/humanos-session", id); }} onDragEnd={() => { setDragging(null); setDropTarget(null); }} onClick={() => { const id = String(session.task_id || ""); if (id) onSelectTask(id); }}><time>{formatTime(session.start_at || session.start)}–{formatTime(session.end_at || session.end)}</time><strong>{String(session.title || taskTitle(tasks, String(session.task_id || "")) || "计划时段")}</strong><small>{session.layer === "candidate" ? "Draft · draggable" : "Confirmed"}</small></button>)}{daySessions.length === 0 && <span className="free-day">{dropTarget === dateKey ? "放到这一天" : "空闲"}</span>}</div></div>;
     })}
   </div>;
 }
@@ -298,8 +381,13 @@ function Empty({ title, detail }: { title: string; detail: string }) { return <d
 function MobileButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) { return <button className={active ? "active" : ""} onClick={onClick}>{children}</button> }
 function taskKey(task: Task) { return String(task.id || task.task_id || task.title || "task"); }
 function taskTitle(tasks: Task[], id: string) { return tasks.find((task) => taskKey(task) === id)?.title; }
+function taskDraft(task: Task): WeeklyTaskDraft { const deadline = String(task.deadline || ""); return { task_id: taskKey(task), title: String(task.title || ""), deadline: deadline.slice(0, 10), deadline_time: String(task.deadline_time || (deadline.includes("T") ? deadline.slice(11, 16) : "")), total_work_minutes: String(task.total_work_minutes ?? task.estimated_minutes ?? 60), priority: priorityLabel(task.priority), expected_difficulty: difficultyLabel(task.expected_difficulty || task.difficulty) }; }
+function priorityLabel(value: unknown) { const normalized = String(value || "").toLowerCase(); return normalized.includes("high") ? "High priority" : normalized.includes("low") ? "Low priority" : "Medium priority"; }
+function difficultyLabel(value: unknown) { const normalized = String(value || "").toLowerCase(); return normalized.includes("demand") || normalized.includes("hard") ? "Demanding effort" : normalized.includes("light") || normalized.includes("easy") ? "Light effort" : "Moderate effort"; }
+function sessionPosition(session: Session, daySessions: Array<Session & { layer: string }>) { const rawStart = String(session.start_at || session.start || ""); const start = new Date(rawStart); const end = new Date(String(session.end_at || session.end || "")); if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return {}; const startMinutes = start.getHours() * 60 + start.getMinutes(); const duration = Math.max(15, Math.round((end.getTime() - start.getTime()) / 60000)); const parallel = daySessions.filter((item) => String(item.start_at || item.start || "") === rawStart); const lane = Math.max(0, parallel.indexOf(session as Session & { layer: string })); const width = parallel.length > 1 ? 100 / parallel.length : 100; return { "--event-top": `${Math.max(0, startMinutes - 360) * 0.67}px`, "--event-height": `${Math.max(34, duration * 0.67)}px`, "--event-left": `${lane * width + 1}%`, "--event-right": `${100 - (lane + 1) * width + 1}%` }; }
 function formatTime(value: unknown) { if (typeof value !== "string") return "--:--"; const date = new Date(value); return Number.isNaN(date.getTime()) ? value.slice(11, 16) : date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }); }
 function formatDeadline(value: unknown) { if (!value) return "无截止时间"; const date = new Date(String(value)); return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }); }
 function formatDuration(seconds: number) { const safe = Math.max(0, Math.floor(seconds)); return `${String(Math.floor(safe / 60)).padStart(2, "0")}:${String(safe % 60).padStart(2, "0")}`; }
 function localDateKey(date: Date) { const year = date.getFullYear(); const month = String(date.getMonth() + 1).padStart(2, "0"); const day = String(date.getDate()).padStart(2, "0"); return `${year}-${month}-${day}`; }
+function localWeekId() { const today = new Date(); const monday = new Date(today); const day = today.getDay() || 7; monday.setDate(today.getDate() - day + 1); monday.setHours(0, 0, 0, 0); return localDateKey(monday); }
 function weekDays() { const now = new Date(); const monday = new Date(now); const day = now.getDay() || 7; monday.setDate(now.getDate() - day + 1); monday.setHours(0, 0, 0, 0); return Array.from({ length: 7 }, (_, index) => { const date = new Date(monday); date.setDate(monday.getDate() + index); return date; }); }

@@ -1,19 +1,45 @@
 # Planning, execution, and learning
 
-## Planning
+## Task reconciliation
 
-Honor fixed events, availability, deadlines, dependencies, remaining work, buffers, confirmed preferences, and current state. Use state primarily for the next suitable session; do not pretend to predict a whole week's future energy. Split long work when useful. Explain meaningful tradeoffs.
+Weekly Setup submits complete task rows with stable `task_id` values. The runtime computes a diff: an existing ID is patched, a row without an ID is created, and an omitted current-week task is marked `removed_from_week` or archived. Completed tasks remain historical. Concrete tasks come only from `tasks.json`.
 
-Write every new or revised schedule to `plan.candidate`. Leave `plan.active` unchanged until the user explicitly confirms. On confirmation, copy the candidate to active, mark it confirmed, clear candidate, and retain the previous active version in history.
+Changing a scheduling field invalidates only affected unstarted future sessions. Past and executed sessions, remaining work, accumulated actual minutes, Context Dump, interruption history, feedback, and memory stay attached to the same task. The current confirmed plan becomes `needs_update`; the next proposal is created from every active Ready task.
 
-## Calendar events
+Impact scope:
 
-For drag, resize, create, or delete events, append the raw event first. Update the candidate plan. If the action edits an active plan, create a revised candidate rather than silently mutating active. Ask why when the answer could reveal a reusable preference. A single action is insufficient to establish a preference.
+- title or ordinary note: no schedule revision by default;
+- deadline: task and downstream dependency chain;
+- duration: task according to remaining work;
+- priority or difficulty: compare the full Ready queue again;
+- dependency: dependency chain;
+- task create/remove: current-week capacity and Ready queue;
+- available windows or buffer: all affected future capacity;
+- fixed event: conflicting future sessions;
+- routine: soft-constraint re-evaluation;
+- long-term rhythm: unstarted sessions only;
+- Momentary State: today's next unstarted session only.
+
+## Plan lifecycle
+
+DeepSeek creates a `proposed` revision. Python validates it without moving sessions. User confirmation changes that revision to `confirmed` and makes it active. When scheduling data changes, the active revision becomes `needs_update`. Confirming the replacement marks the prior revision `superseded`. The formal calendar displays only the current active confirmed revision; the proposed revision is shown as a visual draft.
+
+## Scheduling
+
+Honor available windows, fixed events, deadlines, dependencies, exact remaining work, confirmed parallel pairs, and buffer. Treat routines as soft constraints unless explicitly fixed. Preserve free time. All boundaries use 15-minute increments. Never silently shorten work or drop remaining minutes; put work that cannot fit in `unscheduled_tasks` with a reason.
+
+Momentary State is fresh only when it is user self-report within its validity window. High focus and sufficient energy should make today's next session favor a Ready, important, cognitively demanding task in an appropriate deep-work window. Low-demand activities must not take that window unless a hard constraint, lack of high-demand Ready work, or confirmed learned pattern justifies it. Any departure includes `override_reason` and evidence. Do not extrapolate this state across the week.
+
+Parallel work begins as a semantic suggestion from DeepSeek. The user confirms the exact pair. Python then checks a maximum of two activities, the confirmed IDs, allowed overlap minutes, availability, fixed events, deadlines, dependencies, and the absence of a third overlap. Two language-comprehension activities cannot run in parallel.
+
+## Week rollover
+
+`week_id` is the ISO date of Monday. At rollover, retain Static Profile and learned patterns; archive the old Weekly Context and confirmed plan; keep completed work in history; offer unfinished tasks using remaining minutes; copy only recurring routines by default; and ask the user to reconfirm availability, carry-over tasks, fixed events, and weekly goal. One-time events, temporary constraints, and one-time flexible activities are not copied. Momentary State is collected again.
 
 ## Execution and interruption
 
-Starting, pausing, switching, resuming, and completing a task updates `execution.json` and task progress. On interruption, preserve completed work, remaining work, current location, next action, open questions, reason, and desired resume time. Keep the same task ID.
+Starting, pausing, switching, resuming, and completing updates execution and the matching task. An interruption keeps the same `task_id` and stores `reason`, `progress`, `next_step`, remaining work, and actual minutes. Only affected future sessions become draft revisions. A pause never deletes and recreates a task.
 
 ## Learning
 
-Capture direct stable statements as candidate observations with verbatim evidence and `source: user_self_report`. Capture repeated behavior with event IDs and `source: system_observed`. Ask the user before promotion. Store rejection so the same inference is not repeatedly proposed without new evidence.
+Store an event as episodic memory first. Promote a pattern after three to five similar observations or explicit user confirmation. A one-off action never changes Static Profile. Keep rejected inferences so the same unsupported suggestion is not repeated.
